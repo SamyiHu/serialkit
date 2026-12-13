@@ -207,3 +207,8 @@ jobs:
             publish_if_new "./$dir"
           done
           publish_if_new ./dist-publish
+          # Trigger China npmmirror sync (platform packages first, then host package)
+          for p in win32-x64 linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            curl -fsS -X PUT "https://registry.npmmirror.com/serialkit-uartd-$p/sync" >/dev/null || true
+          done
+          curl -fsS -X PUT "https://registry.npmmirror.com/serialkit/sync" >/dev/null || true

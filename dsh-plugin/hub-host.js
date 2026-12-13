@@ -10,14 +10,14 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildUartdEnv, resolveUartd } from '../scripts/ensure-uartd.mjs'
+import { buildUartdEnv, ensureUartd } from '../scripts/ensure-uartd.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..')
 
-/** Resolve the native Rust `uartd` daemon binary. */
-function hubExecutable() {
-  return resolveUartd()
+/** Resolve (or auto-download if optional dep was skipped) the native Rust `uartd` daemon binary. */
+async function hubExecutable() {
+  return ensureUartd()
 }
 
 /** How long to wait for the child to print HUB_URL= before giving up. */
@@ -32,7 +32,7 @@ const READY_TIMEOUT_MS = 15000
  * @returns {Promise<{ url: string, port: number, pid: number, dispose: () => Promise<void> }>}
  */
 export async function startHub(options = {}) {
-  const executable = hubExecutable()
+  const executable = await hubExecutable()
   if (!existsSync(executable)) {
     throw new Error(`uartd binary not found at ${executable}; run "npm run build:rust" first`)
   }

@@ -10,11 +10,13 @@
  * Prints the absolute path to stdout; nothing else. Used by the npm bin
  * wrappers and by `npm install` (prebuild step).
  */
-import { existsSync, mkdirSync, chmodSync } from 'node:fs'
+import { existsSync, mkdirSync, chmodSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join, dirname, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { spawnSync } from 'node:child_process'
+import { gunzipSync } from 'node:zlib'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const key = `${process.platform}-${process.arch}`
@@ -31,6 +33,102 @@ const VENDORED = {
 const suffix = process.platform === 'win32' ? '.exe' : ''
 
 const require = createRequire(import.meta.url)
+
+function readPackageVersion() {
+  try {
+    return JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version ?? '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+}
+
+function cachedBinaryPath(candidateKey, version = readPackageVersion()) {
+  const home = process.env.HOME || process.env.USERPROFILE || homedir()
+  return join(home, '.mcp-uart', 'bin', `v${version}`, candidateKey, `uartd${suffix}`)
+}
+
+/** Extract a single file from a POSIX ustar/tar buffer (pure Node, zero external tools). */
+export function extractFileFromTar(tarBuffer, targetName) {
+  let offset = 0
+  while (offset + 512 <= tarBuffer.length) {
+    const header = tarBuffer.subarray(offset, offset + 512)
+    if (header.every((b) => b === 0)) break
+    const name = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '')
+    const prefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '')
+    const fullName = prefix ? `${prefix}/${name}` : name
+    const sizeOctal = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim()
+    const size = Number.parseInt(sizeOctal || '0', 8)
+    offset += 512
+    if (!Number.isFinite(size) || size < 0 || offset + size > tarBuffer.length) break
+    const base = fullName.replace(/^\.\//, '').replace(/^package\//, '')
+    if (base === targetName) {
+      return tarBuffer.subarray(offset, offset + size)
+    }
+    offset += Math.ceil(size / 512) * 512
+  }
+  return null
+}
+
+let inFlightDownload = null
+
+/**
+ * Self-healing async binary resolver: tries local resolution first (0ms, offline),
+ * and only when the optional platform package was skipped (e.g. --no-optional or
+ * mirror sync lag) downloads the matching prebuilt tarball once into ~/.mcp-uart/bin/.
+ */
+export async function ensureUartd() {
+  try {
+    return resolveUartd()
+  } catch (syncError) {
+    if (inFlightDownload) return inFlightDownload
+    inFlightDownload = (async () => {
+      const version = readPackageVersion()
+      const binName = `uartd${suffix}`
+      const errors = []
+      for (const candidate of CANDIDATE_KEYS) {
+        if (!VENDORED[candidate]) continue
+        const pkgName = `serialkit-uartd-${candidate}`
+        const dest = cachedBinaryPath(candidate, version)
+        if (existsSync(dest)) {
+          if (process.platform !== 'win32') chmodSync(dest, 0o755)
+          return dest
+        }
+        const urls = [
+          `https://registry.npmmirror.com/${pkgName}/-/${pkgName}-${version}.tgz`,
+          `https://registry.npmjs.org/${pkgName}/-/${pkgName}-${version}.tgz`,
+        ]
+        for (const url of urls) {
+          try {
+            const res = await fetch(url, { signal: AbortSignal.timeout(25000) })
+            if (!res.ok) {
+              errors.push(`${url} -> HTTP ${res.status}`)
+              continue
+            }
+            const tgz = Buffer.from(await res.arrayBuffer())
+            const tar = gunzipSync(tgz)
+            const binaryBytes = extractFileFromTar(tar, binName)
+            if (!binaryBytes || binaryBytes.length < 16384) {
+              errors.push(`${url} -> missing ${binName} in tarball`)
+              continue
+            }
+            mkdirSync(dirname(dest), { recursive: true })
+            const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`
+            writeFileSync(tmp, binaryBytes)
+            if (process.platform !== 'win32') chmodSync(tmp, 0o755)
+            renameSync(tmp, dest)
+            return dest
+          } catch (err) {
+            errors.push(`${url} -> ${err?.message ?? err}`)
+          }
+        }
+      }
+      throw new Error(`${syncError?.message ?? syncError}\n\nAuto-download fallback also failed:\n  ${errors.join('\n  ')}`)
+    })().finally(() => {
+      inFlightDownload = null
+    })
+    return inFlightDownload
+  }
+}
 
 /**
  * Build child-process env with package-local asset paths so global `npm i -g`,
@@ -94,6 +192,13 @@ export function resolveUartd() {
   if (packaged) {
     if (process.platform !== 'win32') chmodSync(packaged, 0o755)
     return packaged
+  }
+  for (const candidate of CANDIDATE_KEYS) {
+    const cached = cachedBinaryPath(candidate)
+    if (existsSync(cached)) {
+      if (process.platform !== 'win32') chmodSync(cached, 0o755)
+      return cached
+    }
   }
   for (const candidate of CANDIDATE_KEYS) {
     const vendored = VENDORED[candidate]

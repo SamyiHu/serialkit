@@ -9,7 +9,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
-import { resolveUartd } from '../scripts/ensure-uartd.mjs'
+import { extractFileFromTar, resolveUartd } from '../scripts/ensure-uartd.mjs'
 
 let failures = 0
 function check(name, fn) {
@@ -77,7 +77,10 @@ check('the publish staging injects optional dependencies, strips native binaries
     const expected = ['win32-x64', 'linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64']
       .map((key) => `serialkit-uartd-${key}`)
     for (const name of expected) assert(names.includes(name), `missing optional dependency: ${name}`)
-    for (const name of names) assert(manifest.optionalDependencies[name] === manifest.version, `${name} version mismatch`)
+    for (const name of names) {
+      const range = manifest.optionalDependencies[name]
+      assert(typeof range === 'string' && range.includes('0.3.'), `${name} unexpected range: ${range}`)
+    }
     assert(!existsSync('dist-publish/bin/win32-x64'), 'vendored win32-x64 binary must not be staged into host package')
     for (const wrapper of ['dist-publish/bin/mcp-uart.mjs', 'dist-publish/bin/mcp-uart-hub.mjs']) {
       assert(existsSync(wrapper), `missing staged wrapper: ${wrapper}`)
@@ -183,6 +186,18 @@ await runAsyncCheck('bin/mcp-uart-hub.mjs works when launched from outside the p
     await new Promise((r) => child.once('exit', r))
     rmSync(isolatedDir, { recursive: true, force: true })
   }
+})
+
+check('pure-Node POSIX tar extractor extracts package/uartd cleanly', () => {
+  const payload = Buffer.from('FAKE-UARTD-BINARY-DATA')
+  const header = Buffer.alloc(512, 0)
+  header.write('package/uartd.exe', 0, 'utf8')
+  header.write(payload.length.toString(8).padStart(11, '0') + '\0', 124, 'ascii')
+  const padded = Buffer.alloc(Math.ceil(payload.length / 512) * 512, 0)
+  payload.copy(padded)
+  const tar = Buffer.concat([header, padded, Buffer.alloc(1024, 0)])
+  const out = extractFileFromTar(tar, 'uartd.exe')
+  assert(out && out.equals(payload), 'tar extractor failed to extract package/uartd.exe')
 })
 
 if (failures > 0) {

@@ -165,7 +165,7 @@ await check('tools row yields to MCP when both are present', async () => {
 
 await check('hub-host spawns uartd hub and drains stderr', async () => {
   const source = await readFile(join(root, 'dsh-plugin', 'hub-host.js'), 'utf8')
-  assert(source.includes('resolveUartd') && source.includes("'hub'"), 'hub-host must resolve and spawn uartd hub')
+  assert((source.includes('ensureUartd') || source.includes('resolveUartd')) && source.includes("'hub'"), 'hub-host must resolve and spawn uartd hub')
   assert(source.includes('HUB_URL='), 'hub-host must parse the HUB_URL marker')
   assert(source.includes('keepDraining'), 'hub-host must keep draining stderr')
 })

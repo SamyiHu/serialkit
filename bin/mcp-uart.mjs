@@ -11,7 +11,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildUartdEnv, RELEASE_URL, resolveUartd } from '../scripts/ensure-uartd.mjs'
+import { buildUartdEnv, ensureUartd, RELEASE_URL } from '../scripts/ensure-uartd.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
@@ -43,7 +43,7 @@ No Node.js? Download a standalone single-file binary (double-click to open Web C
 `)
 }
 
-function runDoctor() {
+async function runDoctor() {
   const version = readVersion()
   console.log(`=== SerialKit Doctor (v${version}) ===`)
   const nodeMajor = Number(process.versions.node.split('.')[0] || 0)
@@ -57,7 +57,7 @@ function runDoctor() {
 
   let bin
   try {
-    bin = resolveUartd()
+    bin = await ensureUartd()
     console.log(`[OK] Native daemon (uartd): ${bin}`)
   } catch (error) {
     console.error(`[FAIL] Native daemon (uartd) missing:\n${String(error?.message ?? error)}`)
@@ -136,10 +136,10 @@ function printConfig(clientArg) {
   console.log('  "command": "/path/to/uartd", "args": ["stdio"]')
 }
 
-function spawnDaemon(daemonArgs) {
+async function spawnDaemon(daemonArgs) {
   let bin
   try {
-    bin = resolveUartd()
+    bin = await ensureUartd()
   } catch (error) {
     console.error(String(error?.message ?? error))
     process.exit(1)
@@ -174,7 +174,7 @@ if (cmd === '-v' || cmd === '--version' || cmd === 'version') {
   process.exit(0)
 }
 if (cmd === 'doctor') {
-  runDoctor()
+  await runDoctor()
   process.exit(0)
 }
 if (cmd === 'config' || cmd === 'setup' || cmd === 'init') {
@@ -182,7 +182,7 @@ if (cmd === 'config' || cmd === 'setup' || cmd === 'init') {
   process.exit(0)
 }
 if (cmd === 'hub') {
-  spawnDaemon(['hub', ...args.slice(1)])
+  await spawnDaemon(['hub', ...args.slice(1)])
 } else if (!cmd || cmd === 'stdio') {
   if (!cmd && process.stdin.isTTY) {
     console.error(
@@ -191,7 +191,7 @@ if (cmd === 'hub') {
       + '     Run "serialkit --help" for all commands or "serialkit doctor" to check ports.',
     )
   }
-  spawnDaemon(['stdio'])
+  await spawnDaemon(['stdio'])
 } else {
   console.error(`Unknown command: ${cmd}\nRun "serialkit --help" for usage.`)
   process.exit(2)

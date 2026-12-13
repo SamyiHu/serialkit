@@ -3181,9 +3181,15 @@ window.__ModuleLoader__.load({
         for (const button of refs.orchestratorCmds.querySelectorAll('button')) button.disabled = !connected || state.orchestrator.running
       }
 
+      let orchestratorLoading = false
+      let hubErrorShown = false
+
       async function loadOrchestrator() {
+        if (orchestratorLoading) return
+        orchestratorLoading = true
         try {
           const data = await readJson('api/orchestrator')
+          if (destroyed) return
           state.orchestrator.available = data?.available === true
           if (state.orchestrator.available) {
             state.orchestrator.profiles = Array.isArray(data?.profiles) ? data.profiles : []
@@ -3204,10 +3210,15 @@ window.__ModuleLoader__.load({
             selectOrchestratorProfile()
           } else {
             refs.tabOrchestrator.disabled = true
+            refs.tabOrchestrator.title = t('orchestratorUnavailable')
           }
         } catch {
+          if (destroyed) return
           state.orchestrator.available = false
           refs.tabOrchestrator.disabled = true
+          refs.tabOrchestrator.title = t('orchestratorUnavailable')
+        } finally {
+          orchestratorLoading = false
         }
         syncOrchestrator()
         renderOrchestratorSmoke()
@@ -3501,16 +3512,36 @@ window.__ModuleLoader__.load({
         try {
           const health = await readJson('api/health')
           if (destroyed) return
+          const wasDown = state.hub !== 'up'
           state.hub = 'up'
+          if (hubErrorShown) {
+            hubErrorShown = false
+            notify(null)
+          }
           syncChips()
+          // Recover Orchestrator & port list automatically when Hub finishes booting
+          // after initial panel mount (so the Orchestrator tab never stays locked disabled).
+          if (!state.orchestrator.available || state.orchestrator.profiles.length === 0) {
+            loadOrchestrator()
+          }
+          if (wasDown && state.ports.length === 0) {
+            loadPorts()
+          }
           if (!health?.activeConnectionId) return
           if (state.connected && health.activeConnectionId === state.connectionId) return
           attach(health.activeConnectionId, health.ownsPort === true)
           notify({ tone: 'info', text: t('monitorAttached') })
-        } catch {
+        } catch (error) {
           if (destroyed) return
           state.hub = 'down'
           syncChips()
+          if (!hubErrorShown) {
+            const msg = errorText(error)
+            if (msg) {
+              hubErrorShown = true
+              notify({ tone: 'error', text: msg })
+            }
+          }
         }
       }
 

@@ -83,7 +83,12 @@ for (const wrapper of BIN_WRAPPERS) {
 }
 
 const optionalDependencies = {}
-for (const platform of PLATFORMS) optionalDependencies[`serialkit-uartd-${platform}`] = version
+// Allow compatible 0.3.x platform packages (>=0.3.2 <0.4.0) so mirror sync lag
+// on a brand-new patch release falls back to the previous 0.3.x daemon binary
+// instead of silently skipping the optional dependency.
+const [maj, min] = String(version).split('.').map((n) => Number.parseInt(n, 10) || 0)
+const platformRange = maj === 0 && min === 3 ? '>=0.3.2 <0.4.0' : `^${version}`
+for (const platform of PLATFORMS) optionalDependencies[`serialkit-uartd-${platform}`] = platformRange
 
 const manifest = {
   ...pkg,

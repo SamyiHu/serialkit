@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildUartdEnv, resolveUartd } from '../scripts/ensure-uartd.mjs'
+import { buildUartdEnv, ensureUartd } from '../scripts/ensure-uartd.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const args = process.argv.slice(2)
@@ -34,7 +34,7 @@ if (args.includes('-v') || args.includes('--version')) {
 
 let bin
 try {
-  bin = resolveUartd()
+  bin = await ensureUartd()
 } catch (error) {
   console.error(String(error?.message ?? error))
   process.exit(1)
