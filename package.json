@@ -1,6 +1,6 @@
 {
   "name": "serialkit",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Cross-harness Serial workbench — DSH plugin, standalone Web console, and MCP server with real-time waveform plotter, protocol dissector, auto-responder, and reset macros.",
   "main": "dsh-plugin/index.js",
   "type": "module",
@@ -62,7 +62,7 @@
   ],
   "engines": {
     "node": ">=18",
-    "dsh": ">=0.2.1-rc.1 <0.3.0-0"
+    "dsh": ">=0.2.1-rc.1 <0.3.0-0 || >=0.3.0-0 <1.0.0-0"
   },
   "dsh": {
     "manifestVersion": 1,
@@ -70,7 +70,7 @@
       "patch": "./dsh-plugin/cordis.patch.yml"
     },
     "engines": {
-      "dsh": ">=0.2.1-rc.1 <0.3.0-0"
+      "dsh": ">=0.2.1-rc.1 <0.3.0-0 || >=0.3.0-0 <1.0.0-0"
     },
     "client": {
       "platform": "web",
@@ -82,9 +82,9 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": "^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.1 || ^0.2.2-rc.1",
-    "@deepseek-ai/dsh-client-locale": ">=0.1.7-rc.2 <0.3.0-0",
-    "@deepseek-ai/dsh-client-ui-theme": ">=0.1.7-rc.2 <0.3.0-0"
+    "@deepseek-ai/dsh": ">=0.1.7-rc.2 <0.3.0-0 || >=0.3.0-0 <1.0.0-0",
+    "@deepseek-ai/dsh-client-locale": ">=0.1.7-rc.2 <0.3.0-0 || >=0.3.0-0 <1.0.0-0",
+    "@deepseek-ai/dsh-client-ui-theme": ">=0.1.7-rc.2 <0.3.0-0 || >=0.3.0-0 <1.0.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh": {
@@ -99,7 +99,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/SamyiHu/serialkit.git"
+    "url": "git+https://github.com/SamyiHu/serialkit.git"
   },
   "bugs": {
     "url": "https://github.com/SamyiHu/serialkit/issues"
