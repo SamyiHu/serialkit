@@ -204,6 +204,6 @@ jobs:
             npm publish "$dir" --access public
           }
           for dir in staging/*/; do
-            publish_if_new "$dir"
+            publish_if_new "./$dir"
           done
-          publish_if_new dist-publish
+          publish_if_new ./dist-publish
