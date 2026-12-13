@@ -11,7 +11,7 @@
 //! the model.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -41,29 +41,30 @@ pub fn run(manager: &Arc<SerialManager>, id: &str, params: &Value) -> Result<Val
 
     // Subscribe before t0 so the first reply cannot be missed.
     let subscription = manager.subscribe();
-    let frames: Arc<Mutex<Vec<Collected>>> = Arc::new(Mutex::new(Vec::new()));
+    let frames_sync: Arc<(Mutex<Vec<Collected>>, Condvar)> = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
     let current_step = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     // One clock for the whole run: steps and frame arrival are stamped from it.
     let started = Instant::now();
 
     let collector = {
-        let frames = Arc::clone(&frames);
+        let frames_sync = Arc::clone(&frames_sync);
         let current_step = Arc::clone(&current_step);
         let stop = Arc::clone(&stop);
         let wanted = id.to_string();
         std::thread::spawn(move || {
             let rx = subscription.0;
             loop {
-                match rx.recv_timeout(Duration::from_millis(2)) {
+                match rx.recv_timeout(Duration::from_millis(5)) {
                     Ok((wire_id, message)) => {
                         if wire_id != wanted { continue; }
                         let t_ms = started.elapsed().as_millis();
-                        frames.lock().unwrap().push(Collected {
+                        frames_sync.0.lock().unwrap().push(Collected {
                             t_ms,
                             after_step: current_step.load(Ordering::Relaxed),
                             message,
                         });
+                        frames_sync.1.notify_all();
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         if stop.load(Ordering::Relaxed) { break; }
@@ -153,58 +154,76 @@ pub fn run(manager: &Arc<SerialManager>, id: &str, params: &Value) -> Result<Val
         // ── wait for a condition ────────────────────────────────────────────
         if let Some(wait) = step.get("wait") {
             let wait_timeout = wait.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(1000);
-            let wait_deadline = Instant::now() + Duration::from_millis(wait_timeout);
-            let until_hex = wait.get("untilHex").and_then(|v| v.as_str()).map(hex_clean);
-            let until_text = wait.get("untilText").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let wait_deadline = (Instant::now() + Duration::from_millis(wait_timeout)).min(deadline);
+            let until_hex = wait.get("untilHex").and_then(|v| v.as_str()).map(hex_clean).filter(|h| !h.is_empty());
+            let until_text = wait.get("untilText").and_then(|v| v.as_str()).map(|s| s.to_string()).filter(|s| !s.is_empty());
             let want_frames = wait.get("frames").and_then(|v| v.as_u64());
             let want_bytes = wait.get("bytes").and_then(|v| v.as_u64());
-            let mut matched;
-            loop {
-                {
-                    let all = frames.lock().unwrap();
-                    let rx_frames: Vec<&Collected> = all.iter()
+            let has_condition = until_hex.is_some()
+                || until_text.is_some()
+                || want_frames.is_some()
+                || want_bytes.is_some();
+
+            let matched = if !has_condition {
+                // A wait with no condition is a fixed delay capped by the run deadline.
+                let rem = wait_deadline.saturating_duration_since(Instant::now());
+                if !rem.is_zero() {
+                    std::thread::sleep(rem);
+                }
+                true
+            } else {
+                // Only inspect frames arriving from this wait step onward so an
+                // earlier step's traffic cannot satisfy a later wait.
+                let (lock, cv) = &*frames_sync;
+                let mut all = lock.lock().unwrap();
+                let start_idx = all.len();
+                loop {
+                    let rx_slice: Vec<&Collected> = all[start_idx..]
+                        .iter()
                         .filter(|c| c.message.direction == Direction::Rx)
                         .collect();
-                    let bytes: u64 = rx_frames.iter().map(|c| c.message.length as u64).sum();
-                    matched = until_hex.as_ref().map(|h| {
-                        rx_frames.iter().any(|c| hex_clean(&c.message.raw).contains(h))
+                    let bytes: u64 = rx_slice.iter().map(|c| c.message.length as u64).sum();
+                    let hit = until_hex.as_ref().map(|h| {
+                        rx_slice.iter().any(|c| hex_clean(&c.message.raw).contains(h))
                     }).unwrap_or(false)
                         || until_text.as_ref().map(|t| {
-                            rx_frames.iter().any(|c| c.message.data.contains(t))
+                            rx_slice.iter().any(|c| c.message.data.contains(t))
                         }).unwrap_or(false)
-                        || want_frames.map(|n| rx_frames.len() as u64 >= n).unwrap_or(false)
+                        || want_frames.map(|n| rx_slice.len() as u64 >= n).unwrap_or(false)
                         || want_bytes.map(|n| bytes >= n).unwrap_or(false);
-                    // A wait with no condition is just a fixed delay.
-                    if until_hex.is_none() && until_text.is_none()
-                        && want_frames.is_none() && want_bytes.is_none()
-                    {
-                        matched = true;
+                    if hit {
+                        break true;
                     }
+                    let now = Instant::now();
+                    if now >= wait_deadline {
+                        break false;
+                    }
+                    let (next, _) = cv.wait_timeout(all, wait_deadline - now).unwrap();
+                    all = next;
                 }
-                if matched || Instant::now() >= wait_deadline || Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            };
             entry["matched"] = json!(matched);
-            entry["waitedMs"] = json!(started.elapsed().as_millis() as u64 - actual);
+            entry["waitedMs"] = json!((started.elapsed().as_millis() as u64).saturating_sub(actual));
         }
 
         step_log.push(entry);
     }
 
     // Tail window: keep collecting so a reply that lands just after the last
-    // step is still captured.
+    // step is still captured, while respecting the overall timeout budget.
     if tail_ms > 0 {
-        let tail_end = Instant::now() + Duration::from_millis(tail_ms);
-        while Instant::now() < tail_end { std::thread::sleep(Duration::from_millis(1)); }
+        let tail_end = (Instant::now() + Duration::from_millis(tail_ms)).min(deadline);
+        let rem = tail_end.saturating_duration_since(Instant::now());
+        if !rem.is_zero() {
+            std::thread::sleep(rem);
+        }
     }
 
     stop.store(true, Ordering::Relaxed);
     let _ = collector.join();
 
     // Real arrival times were stamped by the collector thread.
-    let collected = frames.lock().unwrap();
+    let collected = frames_sync.0.lock().unwrap();
     let total_rx_bytes: usize = collected.iter()
         .filter(|c| c.message.direction == Direction::Rx)
         .map(|c| c.message.length).sum();
@@ -346,5 +365,16 @@ mod tests {
             "steps": [{ "atMs": 0, "send": { "data": "AT\r\n" } }]
         })).unwrap();
         assert!(result["steps"][0]["error"].as_str().is_some(), "must report the write failure");
+    }
+
+    #[test]
+    fn wait_without_condition_delays_for_timeout() {
+        let manager = SerialManager::new();
+        let result = run(&manager, "c", &json!({
+            "steps": [{ "atMs": 0, "wait": { "timeoutMs": 50 } }],
+            "timeoutMs": 1000
+        })).unwrap();
+        assert_eq!(result["steps"][0]["matched"], json!(true));
+        assert!(result["steps"][0]["waitedMs"].as_u64().unwrap() >= 40);
     }
 }

@@ -153,12 +153,18 @@ fn run_poll(ctx: &mut Ctx, act: &Value, log: &mut Value) {
 
     let probe_hex = match (frame, raw_hex) {
         (Some(f), _) => {
-            let bytes = ctx.session.build_frame(
+            match ctx.session.build_frame(
                 num(f.get("cmd"), 0),
                 num(f.get("p1"), 0),
                 num(f.get("p2"), 0),
-            );
-            frame_hex(&bytes)
+            ) {
+                Ok(bytes) => frame_hex(&bytes),
+                Err(err) => {
+                    log["verdict"] = json!("failed");
+                    log["note"] = json!(err);
+                    return;
+                }
+            }
         }
         (None, Some(h)) => h.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase(),
         _ => {
@@ -270,18 +276,29 @@ fn run_poll(ctx: &mut Ctx, act: &Value, log: &mut Value) {
             }
         }
 
-        // Wait out the interval, scanning while we wait so late frames still match.
+        // Wait out the interval via Condvar so incoming frames wake immediately
+        // without 1ms busy-polling.
         let interval_end = attempt_start + interval_ms;
         while ctx.elapsed() < interval_end && ctx.elapsed() < deadline && ctx.stopped.is_none() {
+            let (prev_frames, prev_extras) = {
+                let (f, e) = ctx.session.snapshot();
+                (f.len(), e.len())
+            };
             if let Some((frames, m)) = scan(ctx, base_frames, base_extras) {
                 new_frames = frames;
                 matched = m;
                 break;
             }
-            let left = (interval_end - ctx.elapsed())
-                .min(ctx.remaining().max(0) as u64)
-                .min(1);
-            if left > 0 { std::thread::sleep(Duration::from_millis(left)); }
+            let wait_ms = interval_end
+                .saturating_sub(ctx.elapsed())
+                .min(deadline.saturating_sub(ctx.elapsed()))
+                .min(ctx.remaining().max(0) as u64);
+            if wait_ms == 0 { break; }
+            ctx.session.wait_for_rx_change(
+                prev_frames,
+                prev_extras,
+                Instant::now() + Duration::from_millis(wait_ms),
+            );
         }
         if matched.is_some() { break; }
     }
@@ -312,10 +329,10 @@ fn run_one(ctx: &mut Ctx, act: &Value, log: &mut Value) -> Result<(), String> {
         "send-frame" => {
             let tuple = (num_field(act, "cmd"), num_field(act, "p1"), num_field(act, "p2"));
             ctx.last_frame = Some(tuple);
+            // Capture baseline BEFORE writing so fast replies are counted.
+            let baseline = ctx.session.frame_count();
             let hx = ctx.session.send_frame(tuple.0, tuple.1, tuple.2)?;
             log["sent"] = json!([hx]);
-            let (frames, _) = ctx.session.snapshot();
-            let baseline = frames.len();
             let wait = ctx.remaining().max(5).min(20) as u64;
             ctx.note_first_rx(baseline, wait);
             log["verdict"] = json!("ok");
@@ -323,10 +340,9 @@ fn run_one(ctx: &mut Ctx, act: &Value, log: &mut Value) -> Result<(), String> {
         }
         "send-raw" => {
             let hex = act.get("hex").and_then(|v| v.as_str()).unwrap_or("");
+            let baseline = ctx.session.frame_count();
             let hx = ctx.session.send_raw(hex)?;
             log["sent"] = json!([hx]);
-            let (frames, _) = ctx.session.snapshot();
-            let baseline = frames.len();
             let wait = ctx.remaining().max(5).min(20) as u64;
             ctx.note_first_rx(baseline, wait);
             log["verdict"] = json!("ok");
@@ -454,10 +470,15 @@ fn run_one(ctx: &mut Ctx, act: &Value, log: &mut Value) -> Result<(), String> {
             Ok(())
         }
         "expect-echo" | "get-result" | "collect-frames" | "expect-extra" => {
-            // These share the profile engine's semantics.
+            // Preserve accumulated frames and last_frame across sequence steps.
             let single = vec![act.clone()];
-            ctx.session.run_actions(&single, None)?;
-            log["verdict"] = json!("ok");
+            let mut first_cmd = ctx.last_frame.map(|(c, _, _)| c);
+            let (sent, timed_out) =
+                ctx.session.run_actions_inner(&single, None, &mut ctx.last_frame, &mut first_cmd)?;
+            if !sent.is_empty() {
+                log["sent"] = json!(sent);
+            }
+            log["verdict"] = json!(if timed_out { "timeout" } else { "ok" });
             Ok(())
         }
         other => Err(format!("Unsupported action in sequence: {other}")),
@@ -472,6 +493,7 @@ pub fn run_sequence(session: &OrchestratorSession, actions: &[Value], options: &
 
     let (parsed0, _noise0, sent0, _raw0) = session.stats();
 
+    let (snap_dtr, snap_rts) = session.current_signals();
     let mut ctx = Ctx {
         session,
         started: Instant::now(),
@@ -485,7 +507,7 @@ pub fn run_sequence(session: &OrchestratorSession, actions: &[Value], options: &
         baseline_at_ms: None,
         recovery_ms: None,
         last_frame: None,
-        signals_snapshot: SignalPatch { dtr: Some(true), rts: Some(true), brk: Some(false) },
+        signals_snapshot: SignalPatch { dtr: snap_dtr, rts: snap_rts, brk: Some(false) },
         signals_touched: SignalPatch::empty(),
     };
     session.reset();

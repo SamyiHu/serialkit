@@ -1,11 +1,198 @@
 #!/usr/bin/env node
-/** MCP/UART entry: native Rust daemon (was Node dist/index.js). */
-import { spawn } from 'node:child_process'
-import { resolveUartd } from '../scripts/ensure-uartd.mjs'
+/**
+ * SerialKit CLI & MCP entry:
+ *   serialkit                 Start MCP server over stdio (used by AI clients)
+ *   serialkit hub [--open]    Start the Web Console (HTTP/SSE Hub)
+ *   serialkit doctor          Check Node, daemon binary, serial ports, permissions
+ *   serialkit config [client] Print ready-to-paste MCP client configuration
+ *   serialkit --help          Show usage
+ */
+import { spawn, spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { buildUartdEnv, RELEASE_URL, resolveUartd } from '../scripts/ensure-uartd.mjs'
 
-const bin = resolveUartd()
-const child = spawn(bin, ['stdio'], { stdio: 'inherit' })
-child.on('exit', (code, signal) => {
-  if (signal) process.kill(process.pid, signal)
-  else process.exit(code ?? 0)
-})
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+
+function readVersion() {
+  try {
+    return JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version ?? '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+}
+
+function printHelp() {
+  const version = readVersion()
+  console.log(`SerialKit v${version} — Serial console, Web Hub & MCP server for AI agents
+
+Usage:
+  serialkit                 Start MCP server over stdin/stdout (for AI clients)
+  serialkit hub [options]   Start the Web Console (e.g. serialkit hub --open --port 8787)
+  serialkit doctor          Check Node.js, uartd binary, serial ports & OS permissions
+  serialkit config [client] Print copy-paste MCP JSON config (claude|cursor|vscode|windsurf|dsh)
+  serialkit --version       Show version
+  serialkit --help          Show this help
+
+Zero-install quick start:
+  npx -y serialkit hub --open
+
+No Node.js? Download a standalone single-file binary (double-click to open Web Console):
+  ${RELEASE_URL}
+`)
+}
+
+function runDoctor() {
+  const version = readVersion()
+  console.log(`=== SerialKit Doctor (v${version}) ===`)
+  const nodeMajor = Number(process.versions.node.split('.')[0] || 0)
+  const nodeOk = nodeMajor >= 18
+  console.log(`[${nodeOk ? 'OK' : 'WARN'}] Node.js: v${process.versions.node} (requires >=18)`)
+
+  const env = buildUartdEnv()
+  console.log(
+    `[OK] Web UI assets: ${env.UART_PUBLIC_DIR ? env.UART_PUBLIC_DIR : 'embedded in uartd binary'}`,
+  )
+
+  let bin
+  try {
+    bin = resolveUartd()
+    console.log(`[OK] Native daemon (uartd): ${bin}`)
+  } catch (error) {
+    console.error(`[FAIL] Native daemon (uartd) missing:\n${String(error?.message ?? error)}`)
+    process.exit(1)
+  }
+
+  console.log('')
+  const res = spawnSync(bin, ['doctor'], { stdio: 'inherit', env })
+  if (res.error) {
+    console.error(`[FAIL] Could not execute uartd (${bin}): ${res.error.message}`)
+    process.exit(1)
+  }
+  if (res.status !== 0) {
+    process.exit(res.status ?? 1)
+  }
+
+  console.log('')
+  console.log('Next steps:')
+  console.log('  Web Console: serialkit hub --open')
+  console.log('  MCP Setup:   serialkit config')
+}
+
+function printConfig(clientArg) {
+  const client = String(clientArg ?? 'mcp').toLowerCase()
+  const mcpSnippet = {
+    mcpServers: {
+      serial: {
+        command: 'npx',
+        args: ['-y', 'serialkit'],
+      },
+    },
+  }
+  const vscodeSnippet = {
+    servers: {
+      serial: {
+        type: 'stdio',
+        command: 'npx',
+        args: ['-y', 'serialkit'],
+      },
+    },
+  }
+
+  if (client === 'dsh') {
+    console.log('Install SerialKit as a DeepSeek Harness (DSH) plugin:')
+    console.log('  dsh plugin --profile desktop add serialkit')
+    return
+  }
+
+  if (client === 'vscode' || client === 'vs-code') {
+    console.log('Add to .vscode/mcp.json (or VS Code User mcp.json):')
+    console.log(JSON.stringify(vscodeSnippet, null, 2))
+    return
+  }
+
+  const hintByClient = {
+    claude:
+      process.platform === 'win32'
+        ? 'Claude Desktop config path: %APPDATA%\\Claude\\claude_desktop_config.json'
+        : process.platform === 'darwin'
+          ? 'Claude Desktop config path: ~/Library/Application Support/Claude/claude_desktop_config.json'
+          : 'Claude Desktop config path: ~/.config/Claude/claude_desktop_config.json',
+    cursor: 'Cursor MCP config path: ~/.cursor/mcp.json (or <project>/.cursor/mcp.json)',
+    windsurf: 'Windsurf MCP config path: ~/.codeium/windsurf/mcp_config.json',
+  }
+
+  if (hintByClient[client]) {
+    console.log(hintByClient[client])
+  } else {
+    console.log('Paste into your MCP client configuration (Claude Desktop / Cursor / Cline / Windsurf):')
+  }
+  console.log(JSON.stringify(mcpSnippet, null, 2))
+  console.log('')
+  console.log('Tip: If you already ran `npm install -g serialkit`, you can replace command/args with:')
+  console.log('  "command": "serialkit", "args": []')
+  console.log('Tip: No Node.js? Download standalone uartd from GitHub Releases and use:')
+  console.log('  "command": "/path/to/uartd", "args": ["stdio"]')
+}
+
+function spawnDaemon(daemonArgs) {
+  let bin
+  try {
+    bin = resolveUartd()
+  } catch (error) {
+    console.error(String(error?.message ?? error))
+    process.exit(1)
+  }
+
+  const child = spawn(bin, daemonArgs, { stdio: 'inherit', env: buildUartdEnv() })
+  const forward = (signal) => {
+    try { child.kill(signal) } catch { /* already gone */ }
+  }
+  process.on('SIGINT', () => forward('SIGINT'))
+  process.on('SIGTERM', () => forward('SIGTERM'))
+
+  child.on('error', (error) => {
+    console.error(`failed to start uartd (${bin}): ${error?.message ?? error}`)
+    process.exit(1)
+  })
+  child.on('exit', (code, signal) => {
+    if (signal) process.kill(process.pid, signal)
+    else process.exit(code ?? 0)
+  })
+}
+
+const args = process.argv.slice(2)
+const cmd = args[0]
+
+if (cmd === '-h' || cmd === '--help' || cmd === 'help') {
+  printHelp()
+  process.exit(0)
+}
+if (cmd === '-v' || cmd === '--version' || cmd === 'version') {
+  console.log(`serialkit v${readVersion()}`)
+  process.exit(0)
+}
+if (cmd === 'doctor') {
+  runDoctor()
+  process.exit(0)
+}
+if (cmd === 'config' || cmd === 'setup' || cmd === 'init') {
+  printConfig(args[1])
+  process.exit(0)
+}
+if (cmd === 'hub') {
+  spawnDaemon(['hub', ...args.slice(1)])
+} else if (!cmd || cmd === 'stdio') {
+  if (!cmd && process.stdin.isTTY) {
+    console.error(
+      'SerialKit MCP server (stdio) is waiting for JSON-RPC messages from an AI client.\n'
+      + 'Tip: To open the browser Web Console instead, press Ctrl+C and run: serialkit hub --open\n'
+      + '     Run "serialkit --help" for all commands or "serialkit doctor" to check ports.',
+    )
+  }
+  spawnDaemon(['stdio'])
+} else {
+  console.error(`Unknown command: ${cmd}\nRun "serialkit --help" for usage.`)
+  process.exit(2)
+}

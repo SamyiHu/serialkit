@@ -33,9 +33,9 @@ async function readAgentPref() {
 }
 
 /** The panel row publishes the Hub address it started; fall back to the default. */
-async function readHubUrl(fallback) {
+async function readHubUrl(fallback, hubFilePath = HUB_FILE) {
   try {
-    const parsed = JSON.parse(await readFile(HUB_FILE, 'utf8'))
+    const parsed = JSON.parse(await readFile(hubFilePath, 'utf8'))
     if (typeof parsed?.url === 'string' && parsed.url.length > 0) return parsed.url
   } catch {
     /* not started yet */
@@ -96,9 +96,14 @@ export function apply(ctx, config) {
    * as a fallback, so honouring it avoids duplicate `uart_*` and `mcp__uart__*`
    * entries describing the same serial port.
    */
-  const sync = async (fallbackUrl) => {
-    if (state.tools === null) return
+  const targetHubFile = (typeof config?.hubFile === 'string' && config.hubFile.length > 0)
+    ? config.hubFile
+    : (process.env.UART_HUB_FILE || HUB_FILE)
+
+  const sync = async (fallbackUrl, isStopped) => {
+    if (state.tools === null || isStopped()) return
     const wanted = config?.enabled === false ? false : await readAgentPref()
+    if (isStopped()) return
     const mcp = mcpPresent()
 
     if (!wanted) {
@@ -116,7 +121,9 @@ export function apply(ctx, config) {
       }
       return
     }
-    state.hubUrl = await readHubUrl(fallbackUrl)
+    const nextUrl = await readHubUrl(fallbackUrl, targetHubFile)
+    if (isStopped()) return
+    state.hubUrl = nextUrl
     if (state.mode !== 'native') {
       register()
       state.mode = 'native'
@@ -132,8 +139,9 @@ export function apply(ctx, config) {
 
     toolCtx.effect(() => {
       let stopped = false
-      sync(fallbackUrl)
-      const timer = setInterval(() => { if (!stopped) sync(fallbackUrl) }, POLL_MS)
+      const isStopped = () => stopped
+      sync(fallbackUrl, isStopped)
+      const timer = setInterval(() => { if (!stopped) sync(fallbackUrl, isStopped) }, POLL_MS)
       timer.unref?.()
       return () => {
         stopped = true
@@ -141,11 +149,6 @@ export function apply(ctx, config) {
         unregister()
       }
     }, 'dsh-uart: agent tools')
-  })
-
-  /** Read-only view of which surface won, for diagnostics and tests. */
-  ctx.inject(['tools'], (toolCtx) => {
-    toolCtx.effect(() => () => {}, 'dsh-uart: tools marker')
   })
 }
 

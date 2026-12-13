@@ -1,8 +1,8 @@
 {
   "name": "serialkit",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Cross-harness Serial workbench — DSH plugin, standalone Web console, and MCP server with real-time waveform plotter, protocol dissector, auto-responder, and reset macros.",
-  "main": "bin/mcp-uart.mjs",
+  "main": "dsh-plugin/index.js",
   "type": "module",
   "exports": {
     ".": "./dsh-plugin/index.js",
@@ -46,7 +46,8 @@
     "dist",
     "README.md",
     "LICENSE",
-    "bin",
+    "bin/mcp-uart.mjs",
+    "bin/mcp-uart-hub.mjs",
     "scripts/ensure-uartd.mjs",
     "README.zh-CN.md",
     "locale",
@@ -98,9 +99,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/SamyiHu/mcp-uart.git"
+    "url": "https://github.com/SamyiHu/serialkit.git"
   },
-  "homepage": "https://github.com/SamyiHu/mcp-uart#readme",
+  "bugs": {
+    "url": "https://github.com/SamyiHu/serialkit/issues"
+  },
+  "homepage": "https://github.com/SamyiHu/serialkit#readme",
   "keywords": [
     "mcp",
     "dsh",

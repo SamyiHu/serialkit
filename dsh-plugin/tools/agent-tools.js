@@ -18,10 +18,15 @@ async function callHub(hubUrl, path, init = {}) {
   if (!hubUrl) throw new Error('UART Hub is not running')
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? TIMEOUT_MS)
+  const method = init.method ?? 'GET'
+  const headers = {}
+  if (init.body !== undefined || method === 'POST') headers['content-type'] = 'application/json'
+  const hubToken = process.env.UART_HUB_TOKEN?.trim()
+  if (hubToken) headers.authorization = `Bearer ${hubToken}`
   try {
     const response = await fetch(new URL(path, hubUrl.endsWith('/') ? hubUrl : `${hubUrl}/`), {
-      method: init.method ?? 'GET',
-      headers: init.body === undefined ? undefined : { 'content-type': 'application/json' },
+      method,
+      headers: Object.keys(headers).length > 0 ? headers : undefined,
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
       signal: controller.signal,
     })
@@ -144,16 +149,26 @@ const serialParameters = {
     },
     path: { type: 'string', description: 'Serial port, e.g. COM6 or /dev/ttyUSB0 (action=open).' },
     baudRate: { type: 'integer', description: 'Baud rate (action=open), default 115200.' },
+    dataBits: { type: 'integer', enum: [5, 6, 7, 8], description: 'Data bits (action=open), default 8.' },
+    stopBits: { type: 'integer', enum: [1, 2], description: 'Stop bits (action=open), default 1.' },
+    parity: { type: 'string', enum: ['none', 'odd', 'even'], description: 'Parity (action=open), default none.' },
     data: { type: 'string', description: 'Payload to send (action=write).' },
     encoding: { type: 'string', description: 'utf8 | gbk | gb18030 | big5 | shift_jis | euc-kr | latin1 | hex | base64.' },
     protocol: { type: 'string', enum: ['line', 'raw', 'delimiter', 'modbus-rtu', 'hex-frame', 'slip'], description: 'Framing rule (action=open/configure).' },
+    delimiter: { type: 'string', description: 'Hex delimiter bytes (protocol=delimiter).' },
+    frameStart: { type: 'string', description: 'Hex start marker (protocol=hex-frame).' },
+    frameEnd: { type: 'string', description: 'Hex end marker (protocol=hex-frame).' },
     count: { type: 'integer', description: 'How many recent frames to return (action=read), default 50.' },
-    direction: { type: 'string', enum: ['all', 'rx', 'tx'], description: 'Frame filter (action=read).' },
-    dtr: { type: 'boolean', description: 'DTR level (action=set_signals).' },
-    rts: { type: 'boolean', description: 'RTS level (action=set_signals).' },
+    direction: { type: 'string', enum: ['all', 'rx', 'tx'], description: 'Frame filter (action=read/extract).' },
+    dtr: { type: 'boolean', description: 'DTR level (action=set_signals/open).' },
+    rts: { type: 'boolean', description: 'RTS level (action=set_signals/open).' },
     break: { type: 'boolean', description: 'Pulse BREAK (action=set_signals).' },
-    timeoutMs: { type: 'integer', description: 'capture/timeline: hard upper bound in ms (capture default 3000).' },
+    timeoutMs: { type: 'integer', description: 'capture/timeline/wait: hard upper bound in ms (capture default 3000).' },
+    timeout: { type: 'integer', description: 'Alias for timeoutMs on wait/wait_frame.' },
     silenceMs: { type: 'integer', description: 'capture/wait: stop after this much RX silence.' },
+    silenceTimeout: { type: 'integer', description: 'Alias for silenceMs on action=wait.' },
+    matchHex: { type: 'string', description: 'wait/wait_frame: keep frames whose raw hex contains this.' },
+    matchText: { type: 'string', description: 'wait/wait_frame: keep frames whose text contains this.' },
     send: { type: 'object', description: 'capture: trigger written at t0, e.g. {"data":"READ?\\r\\n"} or {"hex":"AA55"}.' },
     filter: { type: 'object', description: 'capture: {direction, matchHex, matchText, minLength, maxLength}.' },
     stop: { type: 'object', description: 'capture: {bytes, frames, untilHex, untilText} — first match wins.' },
@@ -162,6 +177,7 @@ const serialParameters = {
     steps: { type: 'array', items: { type: 'object' }, description: 'timeline: [{atMs, send|signals|mark|wait}] run on one clock.' },
     tailMs: { type: 'integer', description: 'timeline: keep collecting this long after the last step.' },
     pathSpec: { type: 'string', description: 'extract: last.raw | messages[-1].data | rxHex | rxText | totalBytes | count.' },
+    path_spec: { type: 'string', description: 'Alias for pathSpec on action=extract.' },
     logPath: { type: 'string', description: 'start_monitor: log file path (generated when omitted).' },
   },
   required: ['action'],
@@ -184,8 +200,10 @@ const orchestratorParameters = {
     path: { type: 'string', description: 'Serial port override (action=connect).' },
     baudRate: { type: 'integer', description: 'Baud rate override (action=connect).' },
     name: { type: 'string', description: 'Command name (action=run).' },
+    closePort: { type: 'boolean', description: 'Also close the serial port on action=disconnect.' },
     includeLowPower: { type: 'boolean', description: 'Include low-power steps in smoke (action=smoke).' },
     steps: { type: 'array', items: { type: 'object' }, description: 'Action list (action=sequence).' },
+    actions: { type: 'array', items: { type: 'object' }, description: 'Alias for steps (action=sequence).' },
     options: { type: 'object', description: 'totalBudgetMs / abortOnError / captureFrames (action=sequence).' },
   },
   required: ['action'],
@@ -257,8 +275,16 @@ export function createAgentTools(hubUrl) {
         case 'open': {
           if (!args.path) throw new Error('path is required for action=open')
           const body = { path: args.path, baudRate: args.baudRate ?? 115200 }
+          if (typeof args.dataBits === 'number') body.dataBits = args.dataBits
+          if (typeof args.stopBits === 'number') body.stopBits = args.stopBits
+          if (args.parity) body.parity = args.parity
           if (args.encoding) body.encoding = args.encoding
           if (args.protocol) body.protocol = args.protocol
+          if (args.delimiter) body.delimiter = args.delimiter
+          if (args.frameStart) body.frameStart = args.frameStart
+          if (args.frameEnd) body.frameEnd = args.frameEnd
+          if (typeof args.dtr === 'boolean') body.dtr = args.dtr
+          if (typeof args.rts === 'boolean') body.rts = args.rts
           const data = await callHub(url, 'api/connect', { method: 'POST', body })
           // The Hub hands over an already-open port instead of closing and
           // reopening it, so say so rather than implying a fresh open.
@@ -330,23 +356,43 @@ export function createAgentTools(hubUrl) {
           return text(formatTimeline(data))
         }
         case 'wait': {
-          const body = { timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 10000 }
-          if (typeof args.silenceMs === 'number') body.silenceMs = args.silenceMs
-          if (args.filter) body.filter = args.filter
+          const timeoutMs = typeof args.timeoutMs === 'number'
+            ? args.timeoutMs
+            : (typeof args.timeout === 'number' ? args.timeout : 10000)
+          const silenceMs = typeof args.silenceMs === 'number'
+            ? args.silenceMs
+            : (typeof args.silenceTimeout === 'number' ? args.silenceTimeout : undefined)
+          const body = { timeoutMs }
+          if (typeof silenceMs === 'number') body.silenceMs = silenceMs
+          const filter = { ...(args.filter ?? {}) }
+          if (args.matchHex) filter.matchHex = args.matchHex
+          if (args.matchText) filter.matchText = args.matchText
+          if (args.direction) filter.direction = args.direction
+          if (Object.keys(filter).length > 0) body.filter = filter
           const data = await callHub(url, 'api/capture', { method: 'POST', body, timeoutMs: body.timeoutMs + 5000 })
           return text(formatCapture(data))
         }
         case 'wait_frame': {
-          const body = { timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : 5000, stop: { frames: 1 } }
-          if (args.filter) body.filter = args.filter
+          const timeoutMs = typeof args.timeoutMs === 'number'
+            ? args.timeoutMs
+            : (typeof args.timeout === 'number' ? args.timeout : 5000)
+          const body = { timeoutMs, stop: { frames: 1 } }
+          const filter = { ...(args.filter ?? {}) }
+          if (args.matchHex) filter.matchHex = args.matchHex
+          if (args.matchText) filter.matchText = args.matchText
+          if (args.direction) filter.direction = args.direction
+          if (Object.keys(filter).length > 0) body.filter = filter
           const data = await callHub(url, 'api/capture', { method: 'POST', body, timeoutMs: body.timeoutMs + 5000 })
           return text(formatCapture(data))
         }
         case 'extract': {
-          if (!args.pathSpec) throw new Error('extract needs pathSpec')
-          const data = await callHub(url, 'api/frames?limit=500')
+          const spec = args.pathSpec ?? args.path_spec
+          if (!spec) throw new Error('extract needs pathSpec')
+          const query = new URLSearchParams({ limit: '500' })
+          if (args.direction && args.direction !== 'all') query.set('direction', args.direction)
+          const data = await callHub(url, `api/frames?${query}`)
           const frames = Array.isArray(data.frames) ? data.frames : []
-          return text(`${args.pathSpec} = ${JSON.stringify(extractPath(frames, args.pathSpec))}`)
+          return text(`${spec} = ${JSON.stringify(extractPath(frames, spec))}`)
         }
         case 'start_monitor': {
           const body = {}
@@ -369,6 +415,9 @@ export function createAgentTools(hubUrl) {
           if (args.encoding) body.encoding = args.encoding
           if (args.protocol) body.protocol = args.protocol
           if (args.baudRate) body.baudRate = args.baudRate
+          if (args.delimiter) body.delimiter = args.delimiter
+          if (args.frameStart) body.frameStart = args.frameStart
+          if (args.frameEnd) body.frameEnd = args.frameEnd
           await callHub(url, 'api/config', { method: 'POST', body })
           return text(`reconfigured: ${JSON.stringify(body)}`)
         }
@@ -410,7 +459,8 @@ export function createAgentTools(hubUrl) {
           return text(`Orchestrator ${args.profile} connected${data.opened ? ' (port opened)' : ' (attached to the current port)'}`)
         }
         case 'disconnect': {
-          await callHub(url, 'api/orchestrator/disconnect', { method: 'POST', body: {} })
+          const body = typeof args.closePort === 'boolean' ? { closePort: args.closePort } : {}
+          await callHub(url, 'api/orchestrator/disconnect', { method: 'POST', body })
           return text('Orchestrator session closed')
         }
         case 'run': {
@@ -423,11 +473,12 @@ export function createAgentTools(hubUrl) {
           return text(lines.join('\n'))
         }
         case 'sequence': {
-          if (!Array.isArray(args.steps) || args.steps.length === 0) throw new Error('steps[] is required for action=sequence')
+          const actionList = Array.isArray(args.steps) ? args.steps : args.actions
+          if (!Array.isArray(actionList) || actionList.length === 0) throw new Error('steps[] or actions[] is required for action=sequence')
           const budget = Number(args.options?.totalBudgetMs ?? 25000)
           const data = await callHub(url, 'api/orchestrator/sequence', {
             method: 'POST',
-            body: { actions: args.steps, options: args.options ?? {} },
+            body: { actions: actionList, options: args.options ?? {} },
             timeoutMs: budget + 5000,
           })
           const result = data.result ?? data

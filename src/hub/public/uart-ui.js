@@ -18,6 +18,46 @@
 export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl = null, actions = [], dense = false } = {}) {
   if (!root) throw new Error('createUartUi needs a root element')
 
+  const uid = `u${Math.random().toString(36).slice(2, 8)}`
+  const domId = (suffix) => `${uid}-${suffix}`
+  let destroyed = false
+  let streamRetryTimer = 0
+  let streamRetries = 0
+  let breakTimer = 0
+  let replayGen = 0
+  let macroGen = 0
+  let plotLegendAt = 0
+  let plotThemeCache = null
+  const activeCleanups = new Set()
+
+  const safeHref = (url) => {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url.trim())) return url.trim()
+    return apiUrl('')
+  }
+
+  const MAX_REGEX_PATTERN = 200
+  const MAX_REGEX_INPUT = 2048
+  const regexCache = new Map()
+  const UNSAFE_QUANTIFIER = /(\([^)]*[+*][^)]*\)|\[[^\]]+\][+*])\s*[+*{]/
+  function compileSafeRegex(pattern, flags = 'i') {
+    const raw = String(pattern ?? '').trim()
+    if (!raw || raw.length > MAX_REGEX_PATTERN || UNSAFE_QUANTIFIER.test(raw)) return null
+    const key = `${flags}\0${raw}`
+    if (regexCache.has(key)) return regexCache.get(key)
+    let compiled = null
+    try { compiled = new RegExp(raw, flags) } catch { compiled = null }
+    if (regexCache.size > 128) regexCache.clear()
+    regexCache.set(key, compiled)
+    return compiled
+  }
+  function safeRegexTest(pattern, flags, text) {
+    const re = compileSafeRegex(pattern, flags)
+    if (!re) return false
+    const sample = text.length > MAX_REGEX_INPUT ? text.slice(0, MAX_REGEX_INPUT) : text
+    re.lastIndex = 0
+    return re.test(sample)
+  }
+
   const dict = String(locale).toLowerCase().startsWith('zh') ? ZH : EN
   const t = (key, params) => {
     const template = dict[key] ?? key
@@ -70,7 +110,10 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     /** Binary frame field dissectors shown in the Frame Inspector. */
     fields: [],
     /** Auto-responder rules: trigger delayed TX when RX matches. */
-    responder: { enabled: false, rules: [], timers: new Set() },
+    responder: { enabled: false, rules: [], timers: new Set(), watermarkSeq: 0 },
+    replaying: false,
+    cmdDraftMode: 'text',
+    rulesVersion: 0,
     /** Real-time Serial Plotter state. */
     plotter: {
       paused: false,
@@ -193,62 +236,64 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   function parsePlotValues(text, customRegex) {
     const clean = String(text ?? '').trim()
     if (!clean) return null
+    const sample = clean.length > MAX_REGEX_INPUT ? clean.slice(0, MAX_REGEX_INPUT) : clean
     const pairs = []
     if (customRegex && customRegex.trim().length > 0) {
-      try {
-        const re = new RegExp(customRegex.trim(), 'g')
-        let m
-        let idx = 0
-        while ((m = re.exec(clean)) !== null) {
-          const rawVal = m[2] ?? m[1] ?? m[0]
-          const num = Number(rawVal)
-          if (Number.isFinite(num)) {
-            const name = m[2] !== undefined ? String(m[1]) : `ch${idx}`
-            pairs.push([name, num])
-            idx += 1
-          }
-          if (m.index === re.lastIndex) re.lastIndex += 1
+      const re = compileSafeRegex(customRegex.trim(), 'g')
+      if (!re) return null
+      re.lastIndex = 0
+      let m
+      let idx = 0
+      while ((m = re.exec(sample)) !== null && idx < 16) {
+        const rawVal = m[2] ?? m[1] ?? m[0]
+        const num = Number(rawVal)
+        if (Number.isFinite(num)) {
+          const name = m[2] !== undefined ? String(m[1]) : `ch${idx}`
+          pairs.push([name, num])
+          idx += 1
         }
-        return pairs.length > 0 ? pairs : null
-      } catch {
-        return null
+        if (m.index === re.lastIndex) re.lastIndex += 1
       }
+      return pairs.length > 0 ? pairs : null
     }
     // 1. Named key=value / key:value (e.g. TEMP=27.4C VDD=3.30V or ch0:12.5); skip semver/IP like 2.0.1
     const kvRe = /\b([A-Za-z_][A-Za-z0-9_.-]{0,19})\s*[:=]\s*([-+]?\d+(?:\.\d+)?)(?![.\d])/g
     let match
-    while ((match = kvRe.exec(clean)) !== null) {
+    while ((match = kvRe.exec(sample)) !== null) {
       const num = Number(match[2])
       if (Number.isFinite(num)) pairs.push([match[1], num])
     }
     if (pairs.length > 0) return pairs
     // 2. Pure CSV / whitespace numeric rows (e.g. "27.4, 3.30, 1024")
-    if (/^[-+]?\d+(?:\.\d+)?(?:[\s,;]+[-+]?\d+(?:\.\d+)?)*$/.test(clean)) {
-      const nums = clean.split(/[\s,;]+/).map(Number).filter(Number.isFinite)
+    if (/^[-+]?\d+(?:\.\d+)?(?:[\s,;]+[-+]?\d+(?:\.\d+)?)*$/.test(sample)) {
+      const nums = sample.split(/[\s,;]+/).map(Number).filter(Number.isFinite)
       if (nums.length > 0 && nums.length <= 8) return nums.map((v, i) => [`ch${i}`, v])
     }
     return null
   }
 
-  /** Match first enabled rule against a frame; returns rule action ('red'|'amber'|'green'|'blue'|'mute') or null. */
+  /** Match first enabled rule against a frame; cached per rulesVersion to avoid double evaluation. */
   function matchFrameRule(frame) {
     if (frame._mark) return null
+    if (frame._ruleVer === state.rulesVersion) return frame._ruleTone
     const txt = frameText(frame)
     const raw = String(frame.raw ?? '').toUpperCase()
+    let matched = null
     for (const rule of state.rules) {
       if (!rule.enabled || !rule.pattern) continue
       if (rule.mode === 'hex') {
         const needle = rule.pattern.replace(/\s+/g, '').toUpperCase()
-        if (needle && raw.includes(needle)) return rule.action
+        if (needle && raw.includes(needle)) { matched = rule.action; break }
       } else if (rule.mode === 'text') {
-        if (txt.includes(rule.pattern)) return rule.action
-      } else {
-        try {
-          if (new RegExp(rule.pattern, 'i').test(txt)) return rule.action
-        } catch { /* invalid regex ignored */ }
+        if (txt.includes(rule.pattern)) { matched = rule.action; break }
+      } else if (safeRegexTest(rule.pattern, 'i', txt)) {
+        matched = rule.action
+        break
       }
     }
-    return null
+    frame._ruleVer = state.rulesVersion
+    frame._ruleTone = matched
+    return matched
   }
 
   /** Decode user-defined binary fields for a frame in the Frame Inspector. */
@@ -298,10 +343,14 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   function expandResponderHex(template) {
     const trimmed = String(template ?? '').trim()
     const tokenMatch = trimmed.match(/\{(CRC16|SUM8|XOR8)\}\s*$/i)
-    if (!tokenMatch) return trimmed.replace(/\s+/g, '').toUpperCase()
+    if (!tokenMatch) {
+      const clean = trimmed.replace(/\s+/g, '').toUpperCase()
+      return hexBytesOf(clean) ? clean : ''
+    }
     const prefix = trimmed.slice(0, tokenMatch.index).replace(/\s+/g, '').toUpperCase()
+    if (!hexBytesOf(prefix)) return ''
     const cks = checksumsOf(prefix)
-    if (!cks) return prefix
+    if (!cks) return ''
     const kind = tokenMatch[1].toUpperCase()
     const suffix = kind === 'CRC16' ? cks.crc16.replace(/\s+/g, '') : kind === 'SUM8' ? cks.sum8 : cks.xor8
     return prefix + suffix
@@ -496,12 +545,20 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   refs.session = el('span', { class: 'uart-chip', style: { display: 'none' } })
 
   // tabs -------------------------------------------------------------------
-  refs.tabMonitor = el('button', { class: 'uart-tab is-active', 'data-tab': 'monitor', type: 'button', text: t('tabMonitor'), onclick: () => setTab('monitor') })
-  refs.tabPlotter = el('button', { class: 'uart-tab', 'data-tab': 'plotter', type: 'button', text: t('tabPlotter'), onclick: () => setTab('plotter') })
-  refs.tabOrchestrator = el('button', { class: 'uart-tab', 'data-tab': 'orchestrator', type: 'button', text: t('tabOrchestrator'), onclick: () => setTab('orchestrator') })
-  refs.tabHistory = el('button', { class: 'uart-tab', 'data-tab': 'history', type: 'button', text: t('tabHistory'), onclick: () => setTab('history') })
-  refs.tabCapture = el('button', { class: 'uart-tab', 'data-tab': 'capture', type: 'button', text: t('tabCapture'), onclick: () => setTab('capture') })
-  refs.tabs = el('div', { class: 'uart-tabs' }, refs.tabMonitor, refs.tabPlotter, refs.tabOrchestrator, refs.tabHistory, refs.tabCapture)
+  refs.tabMonitor = el('button', { class: 'uart-tab is-active', role: 'tab', 'aria-selected': 'true', 'data-tab': 'monitor', type: 'button', text: t('tabMonitor'), onclick: () => setTab('monitor') })
+  refs.tabPlotter = el('button', { class: 'uart-tab', role: 'tab', 'aria-selected': 'false', 'data-tab': 'plotter', type: 'button', text: t('tabPlotter'), onclick: () => setTab('plotter') })
+  refs.tabOrchestrator = el('button', { class: 'uart-tab', role: 'tab', 'aria-selected': 'false', 'data-tab': 'orchestrator', type: 'button', text: t('tabOrchestrator'), onclick: () => setTab('orchestrator') })
+  refs.tabHistory = el('button', { class: 'uart-tab', role: 'tab', 'aria-selected': 'false', 'data-tab': 'history', type: 'button', text: t('tabHistory'), onclick: () => setTab('history') })
+  refs.tabCapture = el('button', { class: 'uart-tab', role: 'tab', 'aria-selected': 'false', 'data-tab': 'capture', type: 'button', text: t('tabCapture'), onclick: () => setTab('capture') })
+  refs.tabs = el('div', { class: 'uart-tabs', role: 'tablist' }, refs.tabMonitor, refs.tabPlotter, refs.tabOrchestrator, refs.tabHistory, refs.tabCapture)
+
+  refs.externalLink = el('a', {
+    class: 'uart-link',
+    href: safeHref(externalUrl),
+    target: '_blank',
+    rel: 'noreferrer',
+    text: t('openInBrowser'),
+  })
 
   const header = el(
     'div',
@@ -519,40 +576,34 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       refs.chip,
       refs.session,
       el('span', { class: 'uart-vsep' }),
-      el('a', {
-        class: 'uart-link',
-        href: externalUrl ?? apiUrl(''),
-        target: '_blank',
-        rel: 'noreferrer',
-        text: t('openInBrowser'),
-      }),
+      refs.externalLink,
       el('button', { class: 'uart-link', type: 'button', text: t('refresh'), onclick: () => { loadPorts(); attachIfNeeded(true) } }),
       ...(Array.isArray(actions) ? actions : []),
     ),
   )
 
-  refs.banner = el('div', { class: 'uart-banner', style: { display: 'none' } })
-  refs.toast = el('div', { class: 'uart-toast', style: { display: 'none' } })
+  refs.banner = el('div', { class: 'uart-banner', role: 'alert', style: { display: 'none' } })
+  refs.toast = el('div', { class: 'uart-toast', role: 'status', 'aria-live': 'polite', style: { display: 'none' } })
   /** Persistent ownership strip: the Agent holds the port, so inputs are locked. */
-  refs.owner = el('div', { class: 'uart-banner is-agent', style: { display: 'none' } })
+  refs.owner = el('div', { class: 'uart-banner is-agent', role: 'status', style: { display: 'none' } })
 
   // rail --------------------------------------------------------------------
   refs.port = el('input', {
     class: 'uart-input',
-    id: 'uart-path',
-    list: 'uart-port-list',
+    id: domId('path'),
+    list: domId('port-list'),
     placeholder: t('portPlaceholder'),
     'aria-label': t('sectionPort'),
     oninput: (event) => { state.port = event.target.value; sync() },
   })
-  refs.portList = el('datalist', { id: 'uart-port-list' })
-  refs.baud = el('select', { class: 'uart-select', id: 'uart-baud', onchange: (event) => { state.baud = event.target.value } })
+  refs.portList = el('datalist', { id: domId('port-list') })
+  refs.baud = el('select', { class: 'uart-select', id: domId('baud'), onchange: (event) => { state.baud = event.target.value } })
   for (const rate of [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600]) {
     refs.baud.append(el('option', { value: String(rate), text: String(rate) }))
   }
   refs.encoding = el('select', {
     class: 'uart-select',
-    id: 'uart-encoding',
+    id: domId('encoding'),
     onchange: (event) => {
       state.encoding = event.target.value
       applyEncoding()
@@ -561,15 +612,15 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   for (const encoding of ['utf8', 'ascii', 'latin1', 'gbk', 'hex', 'base64']) {
     refs.encoding.append(el('option', { value: encoding, text: encoding }))
   }
-  refs.dataBits = el('select', { class: 'uart-select', id: 'uart-data-bits' })
+  refs.dataBits = el('select', { class: 'uart-select', id: domId('data-bits'), onchange: (event) => { state.dataBits = event.target.value } })
   for (const bits of [8, 7, 6, 5]) refs.dataBits.append(el('option', { value: String(bits), text: String(bits) }))
-  refs.parity = el('select', { class: 'uart-select', id: 'uart-parity' })
-  for (const parity of ['none', 'even', 'odd', 'mark', 'space']) refs.parity.append(el('option', { value: parity, text: parity }))
-  refs.stopBits = el('select', { class: 'uart-select', id: 'uart-stop-bits' })
+  refs.parity = el('select', { class: 'uart-select', id: domId('parity'), onchange: (event) => { state.parity = event.target.value } })
+  for (const parity of ['none', 'even', 'odd']) refs.parity.append(el('option', { value: parity, text: parity }))
+  refs.stopBits = el('select', { class: 'uart-select', id: domId('stop-bits'), onchange: (event) => { state.stopBits = event.target.value } })
   for (const bits of [1, 2]) refs.stopBits.append(el('option', { value: String(bits), text: String(bits) }))
   refs.protocol = el('select', {
     class: 'uart-select',
-    id: 'uart-protocol',
+    id: domId('protocol'),
     title: t('protocolHint'),
     onchange: (event) => {
       state.protocol = event.target.value
@@ -610,7 +661,11 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     text: t('breakPulse'),
     onclick: async () => {
       await setSignal({ break: true })
-      setTimeout(() => setSignal({ break: false }), 60)
+      clearTimeout(breakTimer)
+      breakTimer = setTimeout(() => {
+        breakTimer = 0
+        if (!destroyed && state.connected) setSignal({ break: false })
+      }, 60)
     },
   })
 
@@ -635,6 +690,18 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     onclick: () => loadPorts(true),
   })
   refs.liveEncodingTag = el('span', { class: 'uart-live-tag', text: t('liveTag'), style: { display: 'none' } })
+  refs.portHelp = el(
+    'details',
+    { class: 'uart-port-help', style: { display: 'none' } },
+    el('summary', { class: 'uart-summary uart-port-help-title', text: t('noPortsHelpTitle') }),
+    el(
+      'ul',
+      { class: 'uart-port-help-list' },
+      el('li', { text: t('noPortsTipCable') }),
+      el('li', { text: t('noPortsTipDriver') }),
+      el('li', { text: t('noPortsTipPerm') }),
+    ),
+  )
   refs.rail = el(
     'div',
     { class: 'uart-card uart-rail' },
@@ -643,11 +710,12 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       { class: 'uart-group uart-port-group' },
       el('p', { class: 'uart-group-title', text: t('sectionPort') }),
       el('div', { class: 'uart-field uart-port-field' }, el('div', { class: 'uart-port-input-row' }, refs.port, refs.portRefresh), refs.portList),
+      refs.portHelp,
       el(
         'div',
         { class: 'uart-row2' },
-        el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: 'uart-baud', text: t('baud') }), refs.baud),
-        el('div', { class: 'uart-field' }, el('label', { class: 'uart-label uart-label-row', for: 'uart-encoding' }, t('encoding'), refs.liveEncodingTag), refs.encoding),
+        el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: domId('baud'), text: t('baud') }), refs.baud),
+        el('div', { class: 'uart-field' }, el('label', { class: 'uart-label uart-label-row', for: domId('encoding') }, t('encoding'), refs.liveEncodingTag), refs.encoding),
       ),
       el(
         'details',
@@ -656,10 +724,10 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
         el(
           'div',
           { class: 'uart-row2', style: { marginTop: '8px' } },
-          el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: 'uart-data-bits', text: t('dataBits') }), refs.dataBits),
-          el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: 'uart-parity', text: t('parity') }), refs.parity),
-          el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: 'uart-stop-bits', text: t('stopBits') }), refs.stopBits),
-          el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: 'uart-protocol', text: t('protocol') }), refs.protocol),
+          el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: domId('data-bits'), text: t('dataBits') }), refs.dataBits),
+          el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: domId('parity'), text: t('parity') }), refs.parity),
+          el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: domId('stop-bits'), text: t('stopBits') }), refs.stopBits),
+          el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: domId('protocol'), text: t('protocol') }), refs.protocol),
         ),
       ),
       refs.connect,
@@ -667,14 +735,16 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       refs.close,
     ),
     el(
-      'div',
-      { class: 'uart-group uart-signal-group' },
-      el('p', { class: 'uart-group-title', text: t('sectionSignal') }),
-      el('div', { class: 'uart-signal-row' }, el('span', { class: 'uart-signal-name', text: t('dtr') }), refs.dtr),
-      el('div', { class: 'uart-signal-row' }, el('span', { class: 'uart-signal-name', text: t('rts') }), refs.rts),
-      refs.break,
-      el('p', { class: 'uart-group-title uart-sub-title', text: t('sectionMacros') }),
-      refs.macroGrid,
+      'details',
+      { class: 'uart-group uart-signal-group', open: true },
+      el('summary', { class: 'uart-summary uart-group-title', text: t('sectionSignal') }),
+      el('div', { class: 'uart-signal-body' },
+        el('div', { class: 'uart-signal-row' }, el('span', { class: 'uart-signal-name', text: t('dtr') }), refs.dtr),
+        el('div', { class: 'uart-signal-row' }, el('span', { class: 'uart-signal-name', text: t('rts') }), refs.rts),
+        refs.break,
+        el('p', { class: 'uart-group-title uart-sub-title', text: t('sectionMacros') }),
+        refs.macroGrid,
+      ),
     ),
   )
   const rail = refs.rail
@@ -761,11 +831,14 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     text: t('clear'),
     onclick: () => {
       state.frames = []
-      state.lastSeq = 0
+      // Keep state.lastSeq intact so SSE reconnects do not replay cleared frames.
+      state.bookmarks = {}
+      state.selectedSeq = null
+      state.unseenWhilePaused = 0
       state.rate.fill(0)
       state.rxTotal = 0
       state.txTotal = 0
-      renderTape()
+      clearSearch()
       renderTelemetry()
     },
   })
@@ -795,7 +868,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   })
   refs.replayInput = el('input', {
     type: 'file',
-    accept: '.json,.csv,.txt',
+    accept: '.json',
     style: { display: 'none' },
     onchange: (event) => { replayFile(event.target.files?.[0] ?? null); event.target.value = '' },
   })
@@ -967,7 +1040,10 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
         const atStart = refs.sendText.selectionStart === 0 && refs.sendText.selectionEnd === 0
         if (atStart || state.sendText.length === 0) {
           event.preventDefault()
-          if (state.cmdHistIdx === -1) state.cmdDraft = state.sendText
+          if (state.cmdHistIdx === -1) {
+            state.cmdDraft = state.sendText
+            state.cmdDraftMode = state.sendMode
+          }
           state.cmdHistIdx = Math.min(state.cmdHistory.length - 1, state.cmdHistIdx + 1)
           const item = state.cmdHistory[state.cmdHistIdx]
           state.sendText = item.text
@@ -980,7 +1056,14 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
         if (atEnd) {
           event.preventDefault()
           state.cmdHistIdx -= 1
-          state.sendText = state.cmdHistIdx < 0 ? state.cmdDraft : state.cmdHistory[state.cmdHistIdx].text
+          if (state.cmdHistIdx < 0) {
+            state.sendText = state.cmdDraft
+            setSendMode(state.cmdDraftMode)
+          } else {
+            const item = state.cmdHistory[state.cmdHistIdx]
+            state.sendText = item.text
+            if (item.mode === 'hex' || item.mode === 'text') setSendMode(item.mode)
+          }
           refs.sendText.value = state.sendText
           syncSend()
         }
@@ -998,10 +1081,54 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     }),
   )
   refs.sendModeSeg.append(...refs.sendModeBtns)
-  refs.sendError = el('span', { class: 'uart-send-error', style: { display: 'none' } })
-  refs.lineEnding = el('select', { class: 'uart-select', id: 'uart-line-ending', style: { width: '76px' }, onchange: (event) => { state.lineEnding = event.target.value; syncSend() } })
+  refs.sendError = el('span', { class: 'uart-send-error', role: 'alert', style: { display: 'none' } })
+  refs.lineEnding = el('select', { class: 'uart-select', id: domId('line-ending'), style: { width: '76px' }, onchange: (event) => { state.lineEnding = event.target.value; syncSend() } })
   refs.lineEnding.append(el('option', { value: '\r\n', text: 'CRLF' }), el('option', { value: '\n', text: 'LF' }), el('option', { value: '', text: t('none') }))
   refs.send = el('button', { class: 'uart-button is-primary uart-send-btn', type: 'button', text: t('send'), onclick: send })
+
+  /** Non-blocking inline prompt modal (works in Electron / DSH Desktop where window.prompt is unavailable). */
+  function promptModal({ title, defaultValue = '', placeholder = '' }) {
+    return new Promise((resolve) => {
+      const existing = root.querySelector('.uart-modal-backdrop')
+      if (existing) existing.remove()
+      const input = el('input', {
+        class: 'uart-input uart-modal-input',
+        type: 'text',
+        value: defaultValue,
+        placeholder,
+      })
+      const finish = (value) => {
+        backdrop.remove()
+        resolve(value)
+      }
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') { event.preventDefault(); finish(input.value) }
+        else if (event.key === 'Escape') { event.preventDefault(); finish(null) }
+      })
+      const backdrop = el(
+        'div',
+        {
+          class: 'uart-modal-backdrop',
+          onclick: (event) => { if (event.target === backdrop) finish(null) },
+        },
+        el(
+          'div',
+          { class: 'uart-modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+          el('div', { class: 'uart-modal-title', text: title }),
+          input,
+          el(
+            'div',
+            { class: 'uart-modal-actions' },
+            el('button', { class: 'uart-button is-quiet', type: 'button', text: t('modalCancel'), onclick: () => finish(null) }),
+            el('button', { class: 'uart-button is-primary', type: 'button', text: t('modalConfirm'), onclick: () => finish(input.value) }),
+          ),
+        ),
+      )
+      root.append(backdrop)
+      input.focus()
+      input.select()
+    })
+  }
 
   // Quick commands: one-click presets, saved with the other prefs.
   refs.quickBar = el('div', { class: 'uart-quick' })
@@ -1010,14 +1137,14 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     type: 'button',
     text: '+',
     title: t('quickAddHint'),
-    onclick: () => {
+    onclick: async () => {
       const text = state.sendText.trim()
       if (text.length === 0) {
         notify({ tone: 'info', text: t('quickNeedText') })
         return
       }
-      const label = window.prompt(t('quickLabelPrompt'), text.slice(0, 24))
-      if (label === null) return
+      const label = await promptModal({ title: t('quickLabelPrompt'), defaultValue: text.slice(0, 24) })
+      if (label === null || destroyed) return
       state.quick.unshift({ label: label.trim() || text.slice(0, 24), text, mode: state.sendMode })
       state.quick = state.quick.slice(0, 24)
       savePrefs()
@@ -1067,7 +1194,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       { class: 'uart-composer-foot' },
       refs.sendModeSeg,
       el('div', { class: 'uart-composer-ending' },
-        el('label', { class: 'uart-label', for: 'uart-line-ending', text: t('lineEnding') }),
+        el('label', { class: 'uart-label', for: domId('line-ending'), text: t('lineEnding') }),
         refs.lineEnding,
       ),
       refs.sendError,
@@ -1084,8 +1211,8 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   )
 
   // orchestrator ---------------------------------------------------------------------
-  refs.orchestratorProfile = el('select', { class: 'uart-select', id: 'uart-orchestrator-profile', onchange: (event) => { state.orchestrator.profile = event.target.value; selectOrchestratorProfile() } })
-  refs.orchestratorPort = el('input', { class: 'uart-input', list: 'uart-port-list', placeholder: t('portPlaceholder'), oninput: (event) => { state.orchestratorPort = event.target.value; syncOrchestrator() } })
+  refs.orchestratorProfile = el('select', { class: 'uart-select', id: domId('orchestrator-profile'), onchange: (event) => { state.orchestrator.profile = event.target.value; selectOrchestratorProfile() } })
+  refs.orchestratorPort = el('input', { class: 'uart-input', list: domId('port-list'), placeholder: t('portPlaceholder'), oninput: (event) => { state.orchestratorPort = event.target.value; syncOrchestrator() } })
   refs.orchestratorBaud = el('input', { class: 'uart-input', type: 'number', min: '110', step: '1', placeholder: t('orchestratorBaudAuto'), oninput: (event) => { state.orchestratorBaud = event.target.value } })
   refs.orchestratorDesc = el('p', { class: 'uart-orchestrator-desc' })
   refs.orchestratorMeta = el('p', { class: 'uart-orchestrator-meta' })
@@ -1127,7 +1254,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       'div',
       { class: 'uart-group uart-orchestrator-form' },
       el('p', { class: 'uart-group-title', text: t('orchestratorSectionProfile') }),
-      el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: 'uart-orchestrator-profile', text: t('orchestratorProfile') }), refs.orchestratorProfile),
+      el('div', { class: 'uart-field' }, el('label', { class: 'uart-label', for: domId('orchestrator-profile'), text: t('orchestratorProfile') }), refs.orchestratorProfile),
       refs.orchestratorDesc,
       refs.orchestratorMeta,
       refs.orchestratorTarget,
@@ -1503,21 +1630,21 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     )
   }
 
-  function toggleBookmark(seq) {
+  async function toggleBookmark(seq) {
     if (state.bookmarks[seq] !== undefined) {
       delete state.bookmarks[seq]
     } else {
-      const note = window.prompt(t('bookmarkPrompt'), '')
-      if (note === null) return
+      const note = await promptModal({ title: t('bookmarkPrompt'), defaultValue: '' })
+      if (note === null || destroyed) return
       state.bookmarks[seq] = note.trim()
     }
     renderTape()
     renderInspector()
   }
 
-  function insertMark() {
-    const label = window.prompt(t('markPrompt'), t('markDefault'))
-    if (label === null) return
+  async function insertMark() {
+    const label = await promptModal({ title: t('markPrompt'), defaultValue: t('markDefault') })
+    if (label === null || destroyed) return
     const nowIso = new Date().toISOString()
     const markFrame = {
       _mark: true,
@@ -1546,7 +1673,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     refs.rulesToggle.textContent = activeRules > 0 ? `${t('rulesBtn')} · ${activeRules}` : t('rulesBtn')
     const activeResp = state.responder.enabled && state.responder.rules.some((r) => r.enabled)
     refs.responderToggle.classList.toggle('is-active-soft', state.drawer === 'responder' || activeResp)
-    refs.responderToggle.textContent = activeResp ? `${t('responderBtn')} · ON` : t('responderBtn')
+    refs.responderToggle.textContent = activeResp ? `${t('responderBtn')} · ${t('responderOn')}` : t('responderBtn')
   }
 
   function toggleDrawer(kind) {
@@ -1584,7 +1711,12 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     const addRule = () => {
       const pattern = rulePat.value.trim()
       if (!pattern) return
+      if (ruleMode.value === 'regex' && !compileSafeRegex(pattern, 'i')) {
+        notify({ tone: 'error', text: t('invalidRegex') })
+        return
+      }
       state.rules.push({ id: `r-${Date.now()}`, enabled: true, pattern, mode: ruleMode.value, action: ruleAct.value })
+      state.rulesVersion += 1
       savePrefs()
       renderRulesDrawer()
       renderTape()
@@ -1593,9 +1725,9 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
 
     const fieldName = el('input', { class: 'uart-input', placeholder: t('fieldNamePlaceholder') })
     const fieldHdr = el('input', { class: 'uart-input', placeholder: t('fieldHeaderPlaceholder') })
-    const fieldOff = el('input', { class: 'uart-input', type: 'number', min: '0', value: '2', title: t('fieldOffset') })
+    const fieldOff = el('input', { class: 'uart-input', type: 'number', min: '0', step: '1', value: '2', title: t('fieldOffset') })
     const fieldType = el('select', { class: 'uart-select' },
-      ...['u8', 'i8', 'u16le', 'u16be', 'i16le', 'i16be', 'u32le', 'f32le', 'hex'].map((tp) => el('option', { value: tp, text: tp })),
+      ...['u8', 'i8', 'u16le', 'u16be', 'i16le', 'i16be', 'u32le', 'u32be', 'f32le', 'hex'].map((tp) => el('option', { value: tp, text: tp })),
     )
     const fieldScale = el('input', { class: 'uart-input', type: 'number', step: 'any', value: '1', title: t('fieldScale') })
     const fieldUnit = el('input', { class: 'uart-input', placeholder: t('fieldUnitPlaceholder') })
@@ -1606,7 +1738,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
         id: `f-${Date.now()}`,
         name,
         headerHex: fieldHdr.value.trim(),
-        offset: Math.max(0, Number(fieldOff.value) || 0),
+        offset: Math.max(0, Math.floor(Number(fieldOff.value) || 0)),
         type: fieldType.value,
         scale: Number(fieldScale.value) || 1,
         unit: fieldUnit.value.trim(),
@@ -1636,11 +1768,11 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
           el('div', { class: 'uart-drawer-form' }, rulePat, ruleMode, ruleAct, el('button', { class: 'uart-button is-compact', type: 'button', 'data-action': 'add-rule', text: '+', onclick: addRule })),
           el('div', { class: 'uart-drawer-list' }, ...state.rules.map((r, i) =>
             el('div', { class: 'uart-drawer-item' },
-              el('input', { type: 'checkbox', checked: r.enabled, onchange: (e) => { r.enabled = e.target.checked; savePrefs(); renderTape(); syncDrawerButtons() } }),
+              el('input', { type: 'checkbox', checked: r.enabled, onchange: (e) => { r.enabled = e.target.checked; state.rulesVersion += 1; savePrefs(); renderTape(); syncDrawerButtons() } }),
               el('span', { class: `uart-rule-dot is-${r.action}` }),
               el('code', { class: 'uart-drawer-code', text: r.pattern }),
               el('span', { class: 'uart-drawer-tag', text: r.mode }),
-              el('button', { class: 'uart-button is-quiet is-compact', type: 'button', text: '×', onclick: () => { state.rules.splice(i, 1); savePrefs(); renderRulesDrawer(); renderTape(); syncDrawerButtons() } }),
+              el('button', { class: 'uart-button is-quiet is-compact', type: 'button', text: '×', onclick: () => { state.rules.splice(i, 1); state.rulesVersion += 1; savePrefs(); renderRulesDrawer(); renderTape(); syncDrawerButtons() } }),
             ),
           )),
         ),
@@ -1680,6 +1812,10 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       const pattern = matchIn.value.trim()
       const reply = replyIn.value
       if (!pattern || !reply) return
+      if (matchMode.value === 'regex' && !compileSafeRegex(pattern, 'i')) {
+        notify({ tone: 'error', text: t('invalidRegex') })
+        return
+      }
       state.responder.rules.push({
         id: `ar-${Date.now()}`,
         enabled: true,
@@ -1738,11 +1874,14 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   }
 
   function feedResponder(frame) {
-    if (!state.connected || !state.responder.enabled || frame.direction !== 'rx' || frame._mark) return
+    if (destroyed || !state.connected || !state.responder.enabled || frame.direction !== 'rx' || frame._mark) return
+    // Never auto-reply to historical SSE replay backlog from before this attach.
+    if (typeof frame.seq === 'number' && frame.seq <= state.responder.watermarkSeq) return
     const txt = frameText(frame)
     const raw = String(frame.raw ?? '').toUpperCase()
+    const now = Date.now()
     for (const rule of state.responder.rules) {
-      if (!rule.enabled || !rule.pattern) continue
+      if (!rule.enabled || !rule.pattern || typeof rule.reply !== 'string') continue
       let matched = false
       if (rule.matchMode === 'hex') {
         const needle = rule.pattern.replace(/\s+/g, '').toUpperCase()
@@ -1750,26 +1889,43 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       } else if (rule.matchMode === 'text') {
         matched = txt.includes(rule.pattern)
       } else {
-        try { matched = new RegExp(rule.pattern, 'i').test(txt) } catch { matched = false }
+        matched = safeRegexTest(rule.pattern, 'i', txt)
       }
       if (!matched) continue
+      // Loop / flood protection: cap each rule at 10 fires per 2 seconds.
+      const recent = (rule._fires ??= []).filter((ts) => now - ts < 2000)
+      if (recent.length >= 10) {
+        rule._fires = recent
+        continue
+      }
+      recent.push(now)
+      rule._fires = recent
       // Dual-instance guard (e.g. main panel + floating window both open):
-      // only let one console instance answer a given RX seq.
+      // key includes connectionId so Hub restarts never drop replies.
       if (frame.seq !== undefined && frame.seq !== null) {
         const seen = (window.__uartResponderSeen ??= new Set())
-        const key = `${apiBase}|${frame.seq}|${rule.id}`
+        const key = `${apiBase}|${state.connectionId ?? ''}|${frame.seq}|${rule.id}`
         if (seen.has(key)) continue
         seen.add(key)
         if (seen.size > 256) seen.delete(seen.values().next().value)
       }
       const fire = () => {
-        if (!state.connected || !state.responder.enabled) return
+        if (destroyed || !state.connected || !state.responder.enabled) return
         rule.hits = (rule.hits ?? 0) + 1
         if (rule.replyMode === 'hex') {
           const hex = expandResponderHex(rule.reply)
-          if (hex) postJson('api/write', { data: hex, encoding: 'hex' }).catch(() => {})
+          if (!hex) {
+            notify({ tone: 'error', text: t('hexInvalidChars') })
+            return
+          }
+          postJson('api/write', { data: hex, encoding: 'hex' }).catch((err) => {
+            if (!destroyed) notify({ tone: 'error', text: t('sendFailed', { reason: errorText(err) }) })
+          })
         } else {
-          postJson('api/write', { data: rule.reply.replace(/\\r/g, '\r').replace(/\\n/g, '\n'), encoding: state.encoding }).catch(() => {})
+          const textEnc = (state.encoding === 'hex' || state.encoding === 'binary') ? 'utf8' : state.encoding
+          postJson('api/write', { data: rule.reply.replace(/\\r/g, '\r').replace(/\\n/g, '\n'), encoding: textEnc }).catch((err) => {
+            if (!destroyed) notify({ tone: 'error', text: t('sendFailed', { reason: errorText(err) }) })
+          })
         }
         if (state.drawer === 'responder') renderResponderDrawer()
       }
@@ -1803,7 +1959,11 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       if (ch.points.length > 1500) ch.points.splice(0, ch.points.length - 1200)
     }
     if (state.tab === 'plotter') {
-      if (addedChannel || state.plotter.samples % 4 === 0) renderPlotLegend()
+      const now = Date.now()
+      if (addedChannel || now - plotLegendAt >= 200) {
+        plotLegendAt = now
+        renderPlotLegend()
+      }
       schedulePlotDraw()
     }
   }
@@ -1815,17 +1975,24 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       return
     }
     for (const [name, ch] of state.plotter.channels.entries()) {
-      const slice = ch.points.slice(-state.plotter.window)
-      const vals = slice.map((p) => p.v)
-      const last = vals.length > 0 ? vals[vals.length - 1] : 0
-      const min = vals.length > 0 ? Math.min(...vals) : 0
-      const max = vals.length > 0 ? Math.max(...vals) : 0
+      const pts = ch.points
+      const start = Math.max(0, pts.length - state.plotter.window)
+      let min = Infinity
+      let max = -Infinity
+      let last = 0
+      for (let i = start; i < pts.length; i += 1) {
+        const v = pts[i].v
+        if (v < min) min = v
+        if (v > max) max = v
+        last = v
+      }
+      if (!Number.isFinite(min)) { min = 0; max = 0 }
       const chip = el(
         'button',
         {
           class: `uart-plot-chip${ch.hidden ? ' is-hidden' : ''}`,
           type: 'button',
-          title: `min ${min.toFixed(2)} · max ${max.toFixed(2)}`,
+          title: t('plotMinMax', { min: min.toFixed(2), max: max.toFixed(2) }),
           onclick: () => { ch.hidden = !ch.hidden; renderPlotLegend(); schedulePlotDraw() },
         },
         el('span', { class: 'uart-plot-swatch', style: { background: ch.color } }),
@@ -1836,11 +2003,21 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     }
   }
 
+  function refreshPlotTheme() {
+    const cs = getComputedStyle(root)
+    plotThemeCache = {
+      borderCol: cs.getPropertyValue('--uart-border').trim() || '#e5e7eb',
+      textCol: cs.getPropertyValue('--uart-text-2').trim() || '#6b7280',
+      surfaceCol: cs.getPropertyValue('--uart-surface').trim() || '#ffffff',
+      inkCol: cs.getPropertyValue('--uart-text').trim() || '#111827',
+    }
+  }
+
   function schedulePlotDraw() {
-    if (state.plotter.raf) return
+    if (destroyed || state.plotter.raf) return
     state.plotter.raf = requestAnimationFrame(() => {
       state.plotter.raf = 0
-      drawPlot()
+      if (!destroyed) drawPlot()
     })
   }
 
@@ -1863,11 +2040,8 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     ctx.clearRect(0, 0, w, h)
     if (activeChannels.length === 0) return
 
-    const cs = getComputedStyle(root)
-    const borderCol = cs.getPropertyValue('--uart-border').trim() || '#e5e7eb'
-    const textCol = cs.getPropertyValue('--uart-text-2').trim() || '#6b7280'
-    const surfaceCol = cs.getPropertyValue('--uart-surface').trim() || '#ffffff'
-    const inkCol = cs.getPropertyValue('--uart-text').trim() || '#111827'
+    if (!plotThemeCache) refreshPlotTheme()
+    const { borderCol, textCol, surfaceCol, inkCol } = plotThemeCache
 
     const pad = { top: 18, right: 16, bottom: 26, left: 54 }
     const plotW = Math.max(10, w - pad.left - pad.right)
@@ -1877,14 +2051,15 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     let yMin = Infinity
     let yMax = -Infinity
     let maxLen = 1
-    for (const [, ch] of activeChannels) {
+    const prepared = activeChannels.map(([name, ch]) => {
       const pts = ch.points.slice(-win)
       maxLen = Math.max(maxLen, pts.length)
       for (const p of pts) {
         if (p.v < yMin) yMin = p.v
         if (p.v > yMax) yMax = p.v
       }
-    }
+      return { name, ch, pts }
+    })
     if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) return
     if (yMax === yMin) { yMin -= 1; yMax += 1 }
     const yPad = (yMax - yMin) * 0.08
@@ -1911,8 +2086,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
 
     const xOf = (idx, len) => pad.left + (len <= 1 ? plotW : (idx / (Math.max(maxLen - 1, 1))) * plotW)
     const yOf = (v) => pad.top + plotH * (1 - (v - yMin) / (yMax - yMin))
-    for (const [, ch] of activeChannels) {
-      const pts = ch.points.slice(-win)
+    for (const { ch, pts } of prepared) {
       ctx.strokeStyle = ch.color
       ctx.lineWidth = 1.75
       ctx.lineJoin = 'round'
@@ -1941,8 +2115,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       ctx.restore()
 
       const lines = []
-      for (const [name, ch] of activeChannels) {
-        const pts = ch.points.slice(-win)
+      for (const { name, ch, pts } of prepared) {
         const pt = pts[Math.min(idx, pts.length - 1)]
         if (!pt) continue
         ctx.fillStyle = ch.color
@@ -1969,6 +2142,13 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     }
   }
 
+  /** Quote and neutralize leading formula triggers (= + - @ tab CR) for safe CSV export. */
+  function csvCell(value) {
+    let text = String(value ?? '')
+    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`
+    return `"${text.replace(/"/g, '""')}"`
+  }
+
   function exportPlotCsv() {
     const names = [...state.plotter.channels.keys()]
     if (names.length === 0) {
@@ -1976,7 +2156,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       return
     }
     const maxLen = Math.max(...names.map((n) => state.plotter.channels.get(n).points.length))
-    const rows = [['index', ...names].join(',')]
+    const rows = [['index', ...names.map(csvCell)].join(',')]
     for (let i = 0; i < maxLen; i += 1) {
       const cols = [String(i)]
       for (const n of names) {
@@ -1997,10 +2177,12 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       return
     }
     if (state.macroRunning) return
+    const myGen = ++macroGen
     state.macroRunning = true
     sync()
     try {
       for (const step of macro.steps) {
+        if (destroyed || !state.connected || myGen !== macroGen) return
         const patch = {}
         if (typeof step.dtr === 'boolean') patch.dtr = step.dtr
         if (typeof step.rts === 'boolean') patch.rts = step.rts
@@ -2009,12 +2191,14 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
         await postJson('api/signals', patch)
         if (step.waitMs > 0) await new Promise((r) => setTimeout(r, step.waitMs))
       }
-      notify({ tone: 'ok', text: t('macroDone', { name: t(macro.labelKey) }) })
+      if (!destroyed && myGen === macroGen) {
+        notify({ tone: 'ok', text: t('macroDone', { name: t(macro.labelKey) }) })
+      }
     } catch (error) {
-      notify({ tone: 'error', text: t('signalFailed', { reason: errorText(error) }) })
+      if (!destroyed) notify({ tone: 'error', text: t('signalFailed', { reason: errorText(error) }) })
     } finally {
       state.macroRunning = false
-      sync()
+      if (!destroyed) sync()
     }
   }
 
@@ -2042,7 +2226,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     if (frame._mark) return true
     if (state.filter.dir !== 'all' && frame.direction !== state.filter.dir) return false
     if (hexFilter.length > 0 && !String(frame.raw ?? '').toUpperCase().includes(hexFilter)) return false
-    if (state.filter.text.length > 0 && !String(frame.data ?? '').includes(state.filter.text)) return false
+    if (state.filter.text.length > 0 && !frameText(frame).toLowerCase().includes(state.filter.text.toLowerCase())) return false
     if (matchFrameRule(frame) === 'mute') return false
     return true
   }
@@ -2110,9 +2294,16 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     applySearch(-1)
   }
 
+  function cssEscape(value) {
+    const str = String(value ?? '')
+    return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(str)
+      : str.replace(/[^a-zA-Z0-9_-]/g, '\\$&')
+  }
+
   function scrollToCurrentHit() {
     if (state.search.currentSeq === null) return
-    const row = refs.tape.querySelector(`[data-seq="${state.search.currentSeq}"]`)
+    const row = refs.tape.querySelector(`[data-seq="${cssEscape(state.search.currentSeq)}"]`)
     if (!row) return
     const top = row.offsetTop - refs.tape.clientHeight / 2 + row.offsetHeight / 2
     refs.tape.scrollTop = Math.max(0, top)
@@ -2178,7 +2369,15 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       return
     }
     const fragment = document.createDocumentFragment()
-    for (const frame of visible.slice(-MAX_ROWS)) fragment.append(frameRow(frame))
+    let slice = visible.slice(-MAX_ROWS)
+    if (state.search.currentSeq !== null && visible.length > MAX_ROWS) {
+      const hitPos = visible.findIndex((f) => f.seq === state.search.currentSeq)
+      if (hitPos >= 0 && hitPos < visible.length - MAX_ROWS) {
+        const start = Math.max(0, Math.min(hitPos - Math.floor(MAX_ROWS / 2), visible.length - MAX_ROWS))
+        slice = visible.slice(start, start + MAX_ROWS)
+      }
+    }
+    for (const frame of slice) fragment.append(frameRow(frame))
     refs.tape.append(fragment)
     if (state.follow) refs.tape.scrollTop = refs.tape.scrollHeight
     syncJumpBottom()
@@ -2219,8 +2418,21 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       const empty = refs.tape.querySelector('.uart-empty')
       if (empty) empty.remove()
       refs.tape.append(fragment)
-      state.visibleCount += matched
+      state.visibleCount = Math.min(state.frames.length, state.visibleCount + matched)
       while (refs.tape.childElementCount > MAX_ROWS) refs.tape.firstElementChild.remove()
+    }
+    if (state.search.query.trim().length > 0 && matched > 0) {
+      const needle = state.search.query.trim().toLowerCase()
+      const hexNeedle = state.search.query.trim().replace(/\s+/g, '').toUpperCase()
+      let addedHit = false
+      for (const frame of rows) {
+        if (frameText(frame).toLowerCase().includes(needle) || String(frame.raw ?? '').toUpperCase().includes(hexNeedle)) {
+          state.search.hits.push(frame)
+          state.search.hitSeqs.add(frame.seq)
+          addedHit = true
+        }
+      }
+      if (addedHit) updateSearchCount()
     }
     refs.count.textContent = `${t('frameCount', { count: state.visibleCount })} · ${t('seq', { seq: state.lastSeq })}`
     if (state.follow) {
@@ -2278,6 +2490,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     const connected = state.connected
     refs.port.disabled = connected
     refs.portRefresh.disabled = connected
+    refs.portHelp.style.display = !connected && state.hub === 'up' && state.ports.length === 0 ? '' : 'none'
     refs.baud.disabled = connected
     // Encoding is live-tunable: a GBK device already streaming must be readable
     // without dropping the port, so this one stays enabled while connected.
@@ -2393,6 +2606,9 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
 
   /** Persisted user preferences; a missing storage entry keeps the defaults. */
   const PREF_KEY = 'mcp-uart.ui'
+  const VALID_RULE_MODES = new Set(['regex', 'text', 'hex'])
+  const VALID_RULE_ACTIONS = new Set(['red', 'amber', 'green', 'blue', 'mute'])
+  const VALID_REPLY_MODES = new Set(['text', 'hex'])
   function savePrefs() {
     try {
       window.localStorage.setItem(PREF_KEY, JSON.stringify({
@@ -2406,9 +2622,10 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
         cmdHistory: state.cmdHistory.slice(0, 50),
         rules: state.rules,
         fields: state.fields,
-        responder: { enabled: state.responder.enabled, rules: state.responder.rules.map(({ hits, ...rest }) => rest) },
+        responder: { enabled: state.responder.enabled, rules: state.responder.rules.map(({ hits, _fires, ...rest }) => rest) },
         plotRegex: state.plotter.regex,
       }))
+      window.dispatchEvent(new CustomEvent('uart-prefs-sync', { detail: { source: uid } }))
     } catch {
       /* storage disabled: the layout still works for this session */
     }
@@ -2423,23 +2640,53 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       if (typeof saved.showAscii === 'boolean') state.showAscii = saved.showAscii
       if (typeof saved.showDelta === 'boolean') state.showDelta = saved.showDelta
       if (saved.sendMode === 'hex' || saved.sendMode === 'text') state.sendMode = saved.sendMode
-      if (typeof saved.plotRegex === 'string') {
+      if (typeof saved.plotRegex === 'string' && saved.plotRegex.length <= MAX_REGEX_PATTERN) {
         state.plotter.regex = saved.plotRegex
         refs.plotRegex.value = saved.plotRegex
       }
       if (Array.isArray(saved.rules)) {
-        state.rules = saved.rules.filter((r) => r && typeof r.pattern === 'string').slice(0, 32)
+        state.rules = saved.rules
+          .filter((r) => r && typeof r.pattern === 'string' && r.pattern.length <= MAX_REGEX_PATTERN)
+          .slice(0, 32)
+          .map((r, i) => ({
+            id: typeof r.id === 'string' ? r.id : `r-${i}`,
+            enabled: r.enabled !== false,
+            pattern: r.pattern,
+            mode: VALID_RULE_MODES.has(r.mode) ? r.mode : 'regex',
+            action: VALID_RULE_ACTIONS.has(r.action) ? r.action : 'red',
+          }))
+        state.rulesVersion += 1
       }
       if (Array.isArray(saved.fields)) {
-        state.fields = saved.fields.filter((f) => f && typeof f.name === 'string').slice(0, 32)
+        state.fields = saved.fields
+          .filter((f) => f && typeof f.name === 'string')
+          .slice(0, 32)
+          .map((f, i) => ({
+            id: typeof f.id === 'string' ? f.id : `f-${i}`,
+            name: f.name.slice(0, 40),
+            headerHex: typeof f.headerHex === 'string' ? f.headerHex : '',
+            offset: Math.max(0, Math.floor(Number(f.offset) || 0)),
+            type: typeof f.type === 'string' ? f.type : 'u8',
+            scale: Number.isFinite(Number(f.scale)) && Number(f.scale) !== 0 ? Number(f.scale) : 1,
+            unit: typeof f.unit === 'string' ? f.unit.slice(0, 16) : '',
+          }))
       }
       if (saved.responder && typeof saved.responder === 'object') {
         state.responder.enabled = saved.responder.enabled === true
         if (Array.isArray(saved.responder.rules)) {
           state.responder.rules = saved.responder.rules
-            .filter((r) => r && typeof r.pattern === 'string')
+            .filter((r) => r && typeof r.pattern === 'string' && r.pattern.length <= MAX_REGEX_PATTERN && typeof r.reply === 'string')
             .slice(0, 32)
-            .map((r) => ({ ...r, hits: 0 }))
+            .map((r, i) => ({
+              id: typeof r.id === 'string' ? r.id : `ar-${i}`,
+              enabled: r.enabled !== false,
+              pattern: r.pattern,
+              matchMode: VALID_RULE_MODES.has(r.matchMode) ? r.matchMode : 'regex',
+              reply: r.reply,
+              replyMode: VALID_REPLY_MODES.has(r.replyMode) ? r.replyMode : 'text',
+              delayMs: Number.isFinite(Number(r.delayMs)) ? Math.max(0, Number(r.delayMs)) : 0,
+              hits: 0,
+            }))
         }
       }
       if (Array.isArray(saved.quick)) {
@@ -2493,6 +2740,8 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     if (typeof ResizeObserver === 'undefined') return
     sizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) applyResponsive(entry.contentRect.width, entry.contentRect.height)
+      plotThemeCache = null
+      if (state.tab === 'plotter') schedulePlotDraw()
     })
     sizeObserver.observe(root)
   }
@@ -2531,15 +2780,23 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       state.asciiWidth = clamp(startW - (moveEvent.clientX - startX), 100, 620)
       applyColumnWidths()
     }
-    const up = () => {
+    const teardown = () => {
       grip.classList.remove('is-dragging')
       root.classList.remove('is-resizing')
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', cancel)
+      activeCleanups.delete(teardown)
+    }
+    const cancel = () => teardown()
+    const up = () => {
+      teardown()
       savePrefs()
     }
+    activeCleanups.add(teardown)
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', cancel)
   })
 
   /** Pointer-drag a vertical divider; deltas are in CSS pixels. */
@@ -2552,15 +2809,23 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       node.classList.add('is-dragging')
       root.classList.add('is-resizing')
       const move = (moveEvent) => setWidth(startW + (moveEvent.clientX - startX))
-      const up = () => {
+      const teardown = () => {
         node.classList.remove('is-dragging')
         root.classList.remove('is-resizing')
         window.removeEventListener('pointermove', move)
         window.removeEventListener('pointerup', up)
+        window.removeEventListener('pointercancel', cancel)
+        activeCleanups.delete(teardown)
+      }
+      const cancel = () => teardown()
+      const up = () => {
+        teardown()
         savePrefs()
       }
+      activeCleanups.add(teardown)
       window.addEventListener('pointermove', move)
       window.addEventListener('pointerup', up)
+      window.addEventListener('pointercancel', cancel)
     })
   }
 
@@ -2595,11 +2860,17 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   function setTab(kind) {
     if (kind === 'orchestrator' && !state.orchestrator.available) return
     state.tab = ['plotter', 'history', 'orchestrator', 'capture'].includes(kind) ? kind : 'monitor'
-    refs.tabMonitor.classList.toggle('is-active', state.tab === 'monitor')
-    refs.tabPlotter.classList.toggle('is-active', state.tab === 'plotter')
-    refs.tabOrchestrator.classList.toggle('is-active', state.tab === 'orchestrator')
-    refs.tabHistory.classList.toggle('is-active', state.tab === 'history')
-    refs.tabCapture.classList.toggle('is-active', state.tab === 'capture')
+    for (const [tabName, btn] of [
+      ['monitor', refs.tabMonitor],
+      ['plotter', refs.tabPlotter],
+      ['orchestrator', refs.tabOrchestrator],
+      ['history', refs.tabHistory],
+      ['capture', refs.tabCapture],
+    ]) {
+      const active = state.tab === tabName
+      btn.classList.toggle('is-active', active)
+      btn.setAttribute('aria-selected', active ? 'true' : 'false')
+    }
     refs.body.style.display = state.tab === 'monitor' ? '' : 'none'
     plotterBody.style.display = state.tab === 'plotter' ? '' : 'none'
     orchestratorBody.style.display = state.tab === 'orchestrator' ? '' : 'none'
@@ -3039,16 +3310,35 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   }
 
   async function syncStatusMeta() {
+    if (destroyed) return
     try {
       const data = await readJson('api/status')
+      if (destroyed) return
       const cfg = data?.active?.config
       state.activePort = cfg?.path ?? ''
       state.activeBaud = Number(cfg?.baudRate ?? 0)
       state.recording = Boolean(data?.monitor?.active)
       state.recordPath = data?.monitor?.logPath ?? ''
-      if (state.connected && state.activePort && !state.port) {
-        state.port = state.activePort
-        refs.port.value = state.activePort
+      if (state.connected && cfg) {
+        if (state.activePort && !state.port) {
+          state.port = state.activePort
+          refs.port.value = state.activePort
+        }
+        if (cfg.baudRate) {
+          const b = String(cfg.baudRate)
+          if ([...refs.baud.options].some((o) => o.value === b)) {
+            state.baud = b
+            refs.baud.value = b
+          }
+        }
+        if (cfg.encoding && [...refs.encoding.options].some((o) => o.value === cfg.encoding)) {
+          state.encoding = cfg.encoding
+          refs.encoding.value = cfg.encoding
+        }
+        if (cfg.protocol && [...refs.protocol.options].some((o) => o.value === cfg.protocol)) {
+          state.protocol = cfg.protocol
+          refs.protocol.value = cfg.protocol
+        }
       }
       syncChips()
       syncRecord()
@@ -3059,8 +3349,11 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
 
   function openStream(sinceSeq) {
     closeStream()
+    if (destroyed || !state.connected) return
     const source = new EventSource(apiUrl(`events/stream?sinceSeq=${sinceSeq}`))
+    source.addEventListener('open', () => { streamRetries = 0 })
     source.addEventListener('frame', (event) => {
+      if (destroyed) return
       try {
         const frame = JSON.parse(event.data)
         if (typeof frame?.seq === 'number') {
@@ -3073,6 +3366,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       }
     })
     source.addEventListener('orchestrator', (event) => {
+      if (destroyed) return
       try {
         const payload = JSON.parse(event.data)
         if (payload?.kind === 'smoke-start') {
@@ -3095,13 +3389,30 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       }
     })
     source.addEventListener('close', () => {
+      closeStream()
       detachLocal()
-      notify({ tone: 'info', text: t('streamClosed') })
+      if (!destroyed) notify({ tone: 'info', text: t('streamClosed') })
     })
+    source.onerror = () => {
+      if (destroyed || !state.connected || state.stream !== source) return
+      // Reconnect manually with bounded backoff using the latest lastSeq so we
+      // never replay stale sinceSeq URLs in a tight browser loop.
+      closeStream()
+      const delay = Math.min(15000, 1000 * (2 ** Math.min(streamRetries, 4)))
+      streamRetries += 1
+      streamRetryTimer = setTimeout(() => {
+        streamRetryTimer = 0
+        if (!destroyed && state.connected) openStream(state.lastSeq)
+      }, delay)
+    }
     state.stream = source
   }
 
   function closeStream() {
+    if (streamRetryTimer) {
+      clearTimeout(streamRetryTimer)
+      streamRetryTimer = 0
+    }
     if (state.stream !== null) {
       state.stream.close()
       state.stream = null
@@ -3109,6 +3420,11 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   }
 
   function detachLocal() {
+    stopAuto()
+    clearResponderTimers()
+    replayGen += 1
+    macroGen += 1
+    state.replaying = false
     state.connected = false
     state.connectionId = null
     state.ownsPort = false
@@ -3117,18 +3433,23 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     state.recording = false
     state.recordPath = ''
     state.selectedSeq = null
-    renderInspector()
-    sync()
+    if (!destroyed) {
+      renderInspector()
+      sync()
+    }
   }
 
   function attach(connectionId, ownsPort) {
+    if (destroyed) return
     state.connected = true
     state.connectionId = connectionId
     state.ownsPort = ownsPort === true
     state.lastSeq = 0
+    state.responder.watermarkSeq = 0
     state.frames = []
     state.selectedSeq = null
     state.unseenWhilePaused = 0
+    streamRetries = 0
     renderTape()
     sync()
     syncStatusMeta()
@@ -3136,19 +3457,28 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     // and the reader does not need history older than the last screenful.
     readJson('api/health')
       .then((health) => {
+        if (destroyed || !state.connected || state.connectionId !== connectionId) return
         const seq = typeof health?.seq === 'number' ? health.seq : 0
+        // Set watermark so historical replay frames never trigger auto-responder.
+        state.responder.watermarkSeq = seq
         openStream(Math.max(0, seq - 200))
       })
-      .catch(() => openStream(0))
+      .catch(() => {
+        if (destroyed || !state.connected || state.connectionId !== connectionId) return
+        openStream(0)
+      })
   }
 
   async function attachIfNeeded(force = false) {
+    if (destroyed) return
+    if (!force && document.hidden) return
     // Follow the Hub's active connection unless the operator deliberately
     // detached: when the Agent opens a port (or switches ports), the panel
     // starts showing that session within one poll instead of staying blank.
     if (!state.autoAttach && !force) return
     try {
       const health = await readJson('api/health')
+      if (destroyed) return
       state.hub = 'up'
       syncChips()
       if (!health?.activeConnectionId) return
@@ -3156,6 +3486,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       attach(health.activeConnectionId, health.ownsPort === true)
       notify({ tone: 'info', text: t('monitorAttached') })
     } catch {
+      if (destroyed) return
       state.hub = 'down'
       syncChips()
     }
@@ -3366,7 +3697,11 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       const rest = match[2].trim()
       if (rest.startsWith('mark ')) steps.push({ atMs, mark: rest.slice(5).trim() })
       else if (rest.startsWith('hex ')) steps.push({ atMs, send: { hex: rest.slice(4).trim() } })
-      else if (rest.startsWith('wait ')) steps.push({ atMs, wait: { timeoutMs: Number(rest.slice(5)) || 100 } })
+      else if (rest.startsWith('wait ')) {
+        const waitMs = Number(rest.slice(5).trim())
+        if (!Number.isFinite(waitMs) || waitMs < 0) throw new Error(t('capTimelineBadLine', { line }))
+        steps.push({ atMs, wait: { timeoutMs: Math.round(waitMs) } })
+      }
       else steps.push({ atMs, send: { data: rest } })
     }
     if (steps.length === 0) throw new Error(t('capTimelineEmpty'))
@@ -3406,25 +3741,26 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     }
     for (const [index, item] of state.quick.entries()) {
       const isHex = item.mode === 'hex'
-      const chip = el('button', {
-        class: 'uart-quick-chip',
+      const sendBtn = el('button', {
+        class: 'uart-quick-send',
         type: 'button',
         title: `${isHex ? '[HEX] ' : ''}${item.text}`,
         disabled: !state.connected,
         onclick: () => { sendString(item.text, item.mode ?? 'text') },
       }, isHex ? el('span', { class: 'uart-quick-tag', text: 'HEX' }) : null, el('span', { text: item.label }))
-      chip.append(el('span', {
+      const removeBtn = el('button', {
         class: 'uart-quick-x',
+        type: 'button',
         text: '×',
         title: t('quickRemove'),
-        onclick: (event) => {
-          event.stopPropagation()
+        'aria-label': t('quickRemove'),
+        onclick: () => {
           state.quick.splice(index, 1)
           savePrefs()
           renderQuick()
         },
-      }))
-      refs.quickBar.append(chip)
+      })
+      refs.quickBar.append(el('div', { class: 'uart-quick-chip' }, sendBtn, removeBtn))
     }
     refs.quickBar.append(refs.quickAdd)
   }
@@ -3443,28 +3779,35 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     owners.set(apiBase, stopAuto)
     state.auto.on = true
     state.auto.sent = 0
-    const tick = async () => {
-      if (!state.auto.on) return
+    const runNext = async () => {
+      if (destroyed || !state.auto.on || !state.connected) {
+        stopAuto()
+        return
+      }
       const ok = await sendString(state.sendText)
+      if (destroyed || !state.auto.on) return
       if (ok) {
         state.auto.sent += 1
         syncAuto()
       }
-      if (state.auto.count > 0 && state.auto.sent >= state.auto.count) stopAuto()
+      if (state.auto.count > 0 && state.auto.sent >= state.auto.count) {
+        stopAuto()
+        return
+      }
+      state.auto.timer = window.setTimeout(runNext, state.auto.intervalMs)
     }
-    state.auto.timer = window.setInterval(tick, state.auto.intervalMs)
-    tick()
     syncAuto()
+    runNext()
   }
   function stopAuto() {
     const owners = window.__uartAutoOwners
     if (owners && owners.get(apiBase) === stopAuto) owners.delete(apiBase)
     state.auto.on = false
     if (state.auto.timer) {
-      window.clearInterval(state.auto.timer)
+      window.clearTimeout(state.auto.timer)
       state.auto.timer = 0
     }
-    syncAuto()
+    if (!destroyed) syncAuto()
   }
 
   // ── export / replay ───────────────────────────────────────────────────────
@@ -3496,10 +3839,15 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       return
     }
     if (format === 'csv') {
-      const quote = (value) => `"${String(value).replace(/"/g, '""')}"`
       const lines = ['time,direction,length,raw,data']
       for (const frame of frames) {
-        lines.push([frame.timestamp, frame.direction, frame.length, frame.raw, quote(frameText(frame))].join(','))
+        lines.push([
+          csvCell(frame.timestamp),
+          csvCell(frame.direction),
+          String(frame.length ?? 0),
+          csvCell(frame.raw),
+          csvCell(frameText(frame)),
+        ].join(','))
       }
       if (downloadFile(`${state.port || 'serial'}_${Date.now()}.csv`, lines.join('\n'), 'text/csv')) {
         notify({ tone: 'ok', text: t('exported', { count: frames.length }) })
@@ -3532,15 +3880,25 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
     refs.replayInput.click()
   }
 
-  /** Re-send frames from an exported JSON file, one every 100 ms. */
+  /** Re-send TX frames from an exported JSON file, one every 100 ms. */
   async function replayFile(file) {
-    if (!file) return
+    if (!file || state.replaying) return
+    if (file.size > 5 * 1024 * 1024) {
+      notify({ tone: 'error', text: t('replayFailed', { reason: 'file exceeds 5 MB limit' }) })
+      return
+    }
+    const myGen = ++replayGen
+    state.replaying = true
     try {
       const text = await file.text()
+      if (destroyed || myGen !== replayGen) return
       const parsed = JSON.parse(text)
-      const frames = (Array.isArray(parsed) ? parsed : parsed.frames ?? [])
-        .filter((frame) => frame && typeof frame.raw === 'string' && frame.raw.length > 0)
-        .slice(0, 500)
+      const rawList = (Array.isArray(parsed) ? parsed : parsed.frames ?? [])
+        .filter((frame) => frame && typeof frame.raw === 'string' && hexBytesOf(frame.raw) !== null)
+      // Prefer TX frames from exported captures so device responses are not echoed back.
+      const txOnly = rawList.filter((frame) => frame.direction === 'tx')
+      const hasDirection = rawList.some((frame) => frame.direction === 'tx' || frame.direction === 'rx')
+      const frames = (hasDirection ? txOnly : rawList).slice(0, 500)
       if (frames.length === 0) {
         notify({ tone: 'info', text: t('replayEmpty') })
         return
@@ -3548,7 +3906,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
       notify({ tone: 'info', text: t('replayStart', { count: frames.length }) })
       let sent = 0
       for (const frame of frames) {
-        if (!state.connected) break
+        if (destroyed || !state.connected || myGen !== replayGen) break
         try {
           await postJson('api/write', { data: frame.raw, encoding: 'hex' })
           sent += 1
@@ -3557,9 +3915,13 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
         }
         await new Promise((resolve) => window.setTimeout(resolve, 100))
       }
-      notify({ tone: sent === frames.length ? 'ok' : 'error', text: t('replayDone', { sent, count: frames.length }) })
+      if (!destroyed && myGen === replayGen) {
+        notify({ tone: sent === frames.length ? 'ok' : 'error', text: t('replayDone', { sent, count: frames.length }) })
+      }
     } catch (error) {
-      notify({ tone: 'error', text: t('replayFailed', { reason: errorText(error) }) })
+      if (!destroyed) notify({ tone: 'error', text: t('replayFailed', { reason: errorText(error) }) })
+    } finally {
+      if (myGen === replayGen) state.replaying = false
     }
   }
 
@@ -3632,13 +3994,36 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   observeSize()
   const onKeyDown = (event) => {
     if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === 'f') {
-      if (state.tab !== 'monitor' || !root.isConnected) return
+      if (state.tab !== 'monitor' || !root.isConnected || root.offsetParent === null) return
+      const active = document.activeElement
+      // Only intercept Ctrl+F when focus is inside this console instance, so
+      // Panel + Floating Window do not hijack each other or unrelated DSH views.
+      if (!(active instanceof Node && root.contains(active))) return
       event.preventDefault()
       refs.searchInput.focus()
       refs.searchInput.select()
     }
   }
   window.addEventListener('keydown', onKeyDown)
+  const syncPrefsFromExternal = () => {
+    loadPrefs()
+    refs.ascii.checked = state.showAscii
+    syncHexToggle()
+    syncDeltaToggle()
+    applyColumnWidths()
+    renderQuick()
+    renderTape()
+    syncDrawerButtons()
+    if (state.drawer !== null) renderDrawer()
+  }
+  const onStorage = (event) => {
+    if (event.key === PREF_KEY) syncPrefsFromExternal()
+  }
+  const onPrefsSync = (event) => {
+    if (event?.detail?.source !== uid) syncPrefsFromExternal()
+  }
+  window.addEventListener('storage', onStorage)
+  window.addEventListener('uart-prefs-sync', onPrefsSync)
   bindGrip(
     refs.railGrip,
     () => state.railWidth,
@@ -3664,7 +4049,7 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   attachIfNeeded()
   loadOrchestrator()
   state.timer = setInterval(() => attachIfNeeded(), 1500)
-  state.orchestrator.timer = setInterval(() => { if (state.tab === 'orchestrator') refreshOrchestrator() }, 3000)
+  state.orchestrator.timer = setInterval(() => { if (!document.hidden && state.tab === 'orchestrator') refreshOrchestrator() }, 3000)
   state.rateTimer = setInterval(() => {
     state.rate.push(0)
     state.rate.shift()
@@ -3672,16 +4057,28 @@ export function createUartUi({ root, apiBase = './', locale = 'zh', externalUrl 
   }, 1000)
 
   return {
+    setExternalUrl(nextUrl) {
+      if (destroyed) return
+      refs.externalLink.href = safeHref(nextUrl)
+    },
     destroy() {
+      destroyed = true
+      state.connected = false
+      replayGen += 1
+      macroGen += 1
       stopAuto()
       clearResponderTimers()
+      clearTimeout(breakTimer)
       clearInterval(state.timer)
       clearInterval(state.orchestrator.timer)
       clearInterval(state.rateTimer)
-      clearTimeout(refs.bannerTimer)
       clearTimeout(refs.toastTimer)
       clearTimeout(state.history.timer)
+      for (const cleanup of [...activeCleanups]) cleanup()
+      activeCleanups.clear()
       window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('storage', onStorage)
+      window.removeEventListener('uart-prefs-sync', onPrefsSync)
       document.removeEventListener('click', onDocClick)
       if (sizeObserver !== null) sizeObserver.disconnect()
       if (flushScheduled) cancelAnimationFrame(flushHandle)
@@ -3895,6 +4292,10 @@ const ZH = {
   orchestratorFramesValue: '解析 {parsed} · 发送 {sent}',
   refreshPorts: '重新扫描串口',
   portsRefreshed: '已扫描到 {count} 个串口',
+  noPortsHelpTitle: '未检测到串口？查看排查建议',
+  noPortsTipCable: '确认使用带数据线的 USB 线（非纯充电线），插好后点击右侧 ↻ 刷新。',
+  noPortsTipDriver: 'Windows 设备管理器若有感叹号，请安装 CH340 / CP2102 / FTDI 驱动。',
+  noPortsTipPerm: 'Linux 需将用户加入 dialout 组：sudo usermod -aG dialout $USER 后重新登录。',
   liveTag: '实时',
   toggleDelta: '切换时间戳 / 帧间隔 (Δt)',
   recordStart: '录制日志',
@@ -3974,6 +4375,11 @@ const ZH = {
   plotLegendEmpty: '等待带数值的 RX 帧（如 TEMP=27.4C VDD=3.30V 或 12.3,45.6）…',
   plotEmptyTitle: '等待波形数据',
   plotEmptyBody: '连接串口后，包含 KEY=VALUE、KEY:VALUE 或逗号分隔数值的 RX 帧会自动绘制成实时多通道曲线。',
+  plotMinMax: '最小 {min} · 最大 {max}',
+  responderOn: '已开',
+  invalidRegex: '正则表达式无效或存在回溯风险',
+  modalConfirm: '确定',
+  modalCancel: '取消',
 }
 
 const EN = {
@@ -4163,6 +4569,10 @@ const EN = {
   orchestratorFramesValue: '{parsed} parsed · {sent} sent',
   refreshPorts: 'Rescan serial ports',
   portsRefreshed: 'Found {count} serial port(s)',
+  noPortsHelpTitle: 'No serial ports? Troubleshooting',
+  noPortsTipCable: 'Use a data-capable USB cable (not charge-only), then click ↻ to rescan.',
+  noPortsTipDriver: 'On Windows, install CH340 / CP2102 / FTDI drivers if Device Manager shows a warning.',
+  noPortsTipPerm: 'On Linux, grant port access: sudo usermod -aG dialout $USER, then log out and back in.',
   liveTag: 'Live',
   toggleDelta: 'Toggle timestamp / inter-frame delta (Δt)',
   recordStart: 'Record log',
@@ -4242,6 +4652,11 @@ const EN = {
   plotLegendEmpty: 'Waiting for numeric RX frames (e.g. TEMP=27.4C VDD=3.30V or 12.3,45.6)…',
   plotEmptyTitle: 'Waiting for numeric data',
   plotEmptyBody: 'RX frames containing KEY=VALUE, KEY:VALUE, or comma-separated numbers are plotted automatically in real time.',
+  plotMinMax: 'min {min} · max {max}',
+  responderOn: 'ON',
+  invalidRegex: 'Invalid or potentially unsafe regular expression',
+  modalConfirm: 'OK',
+  modalCancel: 'Cancel',
 }
 
 const CSS = `
@@ -4433,6 +4848,23 @@ const CSS = `
   outline: 2px solid var(--uart-brand); outline-offset: -1px;
 }
 .uart-advanced { display: flex; flex-direction: column; gap: 6px; }
+.uart-port-help {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--uart-border-strong);
+  background: var(--uart-surface-2);
+  font-size: 11px;
+  color: var(--uart-text-2);
+}
+.uart-port-help[open] .uart-summary::before { transform: rotate(90deg); }
+.uart-port-help-list {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 1.4;
+}
 .uart-summary {
   width: fit-content; list-style: none; cursor: pointer;
   color: var(--uart-text-2); font-size: 11px; font-weight: 500; user-select: none;
@@ -4715,7 +5147,7 @@ const CSS = `
 .uart-hex { min-width: 0; color: var(--uart-text); font-weight: 500; white-space: pre-wrap; overflow-wrap: anywhere; }
 .uart-ascii { min-width: 0; color: var(--uart-ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .uart-frame, .uart-history-row { user-select: none; -webkit-user-select: none; }
-.uart-ascii { user-select: text; -webkit-user-select: text; cursor: text; }
+.uart-hex, .uart-ascii { user-select: text; -webkit-user-select: text; cursor: text; }
 .uart-frame ::selection, .uart-frame::selection { background: color-mix(in srgb, var(--uart-brand) 24%, transparent); }
 
 /* ── Frame Inspector (docked bottom of tape) ────────────────────────────── */
@@ -4790,20 +5222,28 @@ const CSS = `
 .uart-hint { color: var(--uart-ink-3); font-size: 11px; text-align: right; white-space: nowrap; }
 .uart-quick { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 .uart-quick-chip {
-  display: inline-flex; align-items: center; gap: 4px;
-  max-width: 220px; padding: 2px 7px;
+  display: inline-flex; align-items: center;
+  max-width: 220px;
   border: 1px solid var(--uart-border); border-radius: 5px;
   background: var(--uart-surface); color: var(--uart-text);
-  font-size: 11px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-size: 11px; overflow: hidden;
 }
-.uart-quick-chip:hover:not(:disabled) { border-color: var(--uart-border-strong); background: var(--uart-surface-2); }
-.uart-quick-chip:disabled { opacity: 0.45; cursor: default; }
+.uart-quick-send {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 6px 2px 7px; border: 0; background: transparent; color: inherit;
+  font: inherit; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.uart-quick-send:hover:not(:disabled) { background: var(--uart-surface-2); }
+.uart-quick-send:disabled { opacity: 0.45; cursor: default; }
 .uart-quick-tag {
   font-size: 9px; font-weight: 700; letter-spacing: .04em;
   padding: 0 4px; border-radius: 3px;
   color: var(--uart-text-2); background: var(--uart-surface-2);
 }
-.uart-quick-x { color: var(--uart-ink-3); font-size: 12px; line-height: 1; }
+.uart-quick-x {
+  border: 0; background: transparent; padding: 2px 6px 2px 3px;
+  color: var(--uart-ink-3); font-size: 12px; line-height: 1; cursor: pointer;
+}
 .uart-quick-x:hover { color: var(--uart-danger); }
 .uart-quick-add {
   width: 20px; height: 20px; padding: 0; line-height: 1;
@@ -4866,9 +5306,27 @@ const CSS = `
   padding: 5px 12px; border-radius: 6px;
   background: var(--uart-ink-strong); color: var(--uart-bg);
   font-size: 11.5px; font-weight: 500; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
   pointer-events: none;
 }
+.uart-modal-backdrop {
+  position: absolute; inset: 0; z-index: 50;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.36); padding: 16px;
+}
+.uart-modal {
+  width: min(340px, 100%); padding: 14px; border-radius: 10px;
+  background: var(--uart-surface); color: var(--uart-text);
+  border: 1px solid var(--uart-border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.uart-modal-title { font-size: 12.5px; font-weight: 600; }
+.uart-modal-input { width: 100%; }
+.uart-modal-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.uart-signal-group > summary { cursor: pointer; list-style: none; }
+.uart-signal-body { display: flex; flex-direction: column; gap: 7px; margin-top: 6px; }
 
 /* ── Capture / Timeline view ────────────────────────────────────────────── */
 .uart-capture-body {
@@ -5063,7 +5521,8 @@ const CSS = `
 .uart-root.is-narrow .uart-port-group > .uart-button.is-block,
 .uart-root.is-narrow .uart-port-group > .uart-row2,
 .uart-root.is-narrow .uart-port-group > .uart-port-field { grid-column: 1 / -1; }
-.uart-root.is-narrow .uart-signal-group { display: none; }
+.uart-root.is-narrow .uart-signal-group { border-top: 1px solid var(--uart-border); padding-top: 6px; }
+.uart-root.is-narrow .uart-signal-group:not([open]) > .uart-signal-body { display: none; }
 .uart-root.is-narrow .uart-drawer-grid { grid-template-columns: minmax(0, 1fr); }
 .uart-root.is-narrow .uart-plot-regex { width: auto !important; flex: 1 1 140px; min-width: 110px; max-width: 100%; }
 
@@ -5081,7 +5540,8 @@ const CSS = `
 .uart-root.is-short .uart-cap-card { padding: 12px 14px; gap: 12px; }
 .uart-root.is-short .uart-capture-output { min-height: 96px; }
 .uart-root.is-short .uart-empty { padding: 10px 14px; gap: 4px; }
-.uart-root.is-very-short .uart-tape-meta { display: none; }
+.uart-root.is-very-short .uart-tape-meta .uart-telemetry,
+.uart-root.is-very-short .uart-tape-meta .uart-vsep { display: none; }
 .uart-root.is-very-short .uart-hint { display: none; }
 .uart-root.is-very-short .uart-empty { padding: 8px 12px; gap: 3px; }
 .uart-root.is-very-short .uart-empty svg { width: 20px; height: 20px; }

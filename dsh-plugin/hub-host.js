@@ -10,24 +10,13 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { resolveUartd } from '../scripts/ensure-uartd.mjs'
+import { buildUartdEnv, resolveUartd } from '../scripts/ensure-uartd.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..')
-const BIN_SUFFIX = process.platform === 'win32' ? '.exe' : ''
-const PLATFORM_KEY = `${process.platform}-${process.arch}`
 
 /** Resolve the native Rust `uartd` daemon binary. */
 function hubExecutable() {
-  const candidates = [
-    process.env.UARTD_BIN,
-    join(REPO_ROOT, 'bin', PLATFORM_KEY, `uartd${BIN_SUFFIX}`),
-    join(REPO_ROOT, 'rust', 'target', 'release', `uartd${BIN_SUFFIX}`),
-    join(REPO_ROOT, 'rust', '.target', 'release', `uartd${BIN_SUFFIX}`),
-  ]
-  for (const candidate of candidates) {
-    if (candidate && existsSync(candidate)) return candidate
-  }
   return resolveUartd()
 }
 
@@ -50,7 +39,7 @@ export async function startHub(options = {}) {
 
   const port = String(options.port ?? 8787)
   const span = String(options.portSpan ?? 30)
-  const env = { ...process.env }
+  const env = buildUartdEnv(process.env)
 
   const child = spawn(
     executable,
@@ -121,15 +110,16 @@ function waitForUrl(child, timeoutMs, preferredPort, span) {
 
     const onData = (chunk) => {
       buffer += String(chunk)
-      const match = buffer.match(/HUB_URL=(\S+)/)
+      // Require newline terminator so chunk boundaries never truncate the port.
+      const match = buffer.match(/HUB_URL=(\S+)\r?\n/)
       if (match) finish(null, match[1].trim())
-      else if (/Hub fatal:/.test(buffer)) finish(new Error(buffer.trim().split('\n').pop() ?? 'Hub failed to start'))
+      else if (/uartd: cannot bind/.test(buffer)) finish(new Error(buffer.trim().split('\n').pop() ?? 'Hub failed to start'))
     }
     const onExit = (code) => finish(new Error(`UART Hub exited early (code ${code}); stderr: ${buffer.trim().slice(-400)}`))
     const onError = (error) => finish(new Error(`UART Hub could not start: ${error?.message ?? error}`))
 
-    // Poll the port range for a healthy Hub. Any responder wins; the child owns
-    // exactly one of these ports, so this is safe even when stderr is lost.
+    // Poll the port range for a healthy Hub owned by THIS child PID so we never
+    // accidentally latch onto an unrelated Hub already occupying an earlier port.
     const poll = setInterval(async () => {
       const first = Number(preferredPort ?? 8787)
       const last = first + Number(span ?? 30)
@@ -138,7 +128,7 @@ function waitForUrl(child, timeoutMs, preferredPort, span) {
           const response = await fetch(`http://127.0.0.1:${p}/api/health`, { signal: AbortSignal.timeout(300) })
           if (!response.ok) continue
           const data = await response.json()
-          if (data?.ok === true) {
+          if (data?.ok === true && (child.pid == null || data?.pid === child.pid)) {
             finish(null, `http://127.0.0.1:${p}`)
             return
           }

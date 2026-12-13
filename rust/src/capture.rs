@@ -63,15 +63,18 @@ fn stop_reason(msg: &SerialMessage, cond: &Value, frames: usize, bytes: usize) -
 }
 
 /// Apply a start marker: frames before it are dropped (the marker frame itself
-/// is included and becomes index 0).
-fn apply_start(messages: Vec<(u128, SerialMessage)>, start_hex: Option<&str>) -> Vec<(u128, SerialMessage)> {
-    let Some(marker) = start_hex.map(hex_clean).filter(|h| !h.is_empty()) else { return messages };
+/// is included and becomes index 0). If a start marker was requested but never
+/// appeared, returns an empty list with `matched = false`.
+fn apply_start(messages: Vec<(u128, SerialMessage)>, start_hex: Option<&str>) -> (Vec<(u128, SerialMessage)>, bool) {
+    let Some(marker) = start_hex.map(hex_clean).filter(|h| !h.is_empty()) else {
+        return (messages, true);
+    };
     for (i, (_t, m)) in messages.iter().enumerate() {
         if hex_clean(&m.raw).contains(&marker) {
-            return messages[i..].to_vec();
+            return (messages[i..].to_vec(), true);
         }
     }
-    messages
+    (Vec::new(), false)
 }
 
 /// Run a capture. Returns a JSON object with relative-timestamped frames.
@@ -105,6 +108,8 @@ pub fn capture(
     let include_tx = params.get("includeTx").and_then(|v| v.as_bool()).unwrap_or(false);
 
     let mut collected: Vec<(u128, SerialMessage)> = Vec::new();
+    let mut rx_frames: usize = 0;
+    let mut rx_bytes: usize = 0;
     let reason: &'static str;
     let mut last_rx: Option<Instant> = None;
 
@@ -114,7 +119,7 @@ pub fn capture(
 
         // Silence: no RX for silenceMs and we already have data.
         if let Some(silence) = silence_ms {
-            if !collected.is_empty() {
+            if rx_frames > 0 {
                 if let Some(t) = last_rx {
                     if t.elapsed() >= Duration::from_millis(silence) {
                         reason = "silence";
@@ -143,17 +148,18 @@ pub fn capture(
         if !msg_matches(&msg, &filter) { continue; }
 
         let t = started.elapsed().as_millis();
+        rx_frames += 1;
+        rx_bytes += msg.length;
         collected.push((t, msg.clone()));
 
-        let bytes: usize = collected.iter().filter(|(_, m)| m.direction == Direction::Rx).map(|(_, m)| m.length).sum();
-        if let Some(r) = stop_reason(&msg, &cond, collected.len(), bytes) {
+        if let Some(r) = stop_reason(&msg, &cond, rx_frames, rx_bytes) {
             reason = r;
             break;
         }
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let filtered = apply_start(collected, start_hex);
+    let (filtered, start_matched) = apply_start(collected, start_hex);
 
     let frames: Vec<Value> = filtered.iter().map(|(t, m)| {
         json!({
@@ -168,14 +174,18 @@ pub fn capture(
 
     let total_bytes: usize = filtered.iter().filter(|(_, m)| m.direction == Direction::Rx).map(|(_, m)| m.length).sum();
 
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "reason": reason,
         "elapsedMs": elapsed_ms,
         "frameCount": frames.len(),
         "totalBytes": total_bytes,
         "frames": frames,
-    }))
+    });
+    if start_hex.map(hex_clean).filter(|h| !h.is_empty()).is_some() {
+        out["startMatched"] = json!(start_matched);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -322,5 +332,17 @@ mod tests {
             "filter": { "matchHex": "FF" }
         }));
         assert_eq!(r["frameCount"], 1, "only the FF frame passes the filter");
+    }
+
+    #[test]
+    fn start_hex_missing_returns_empty() {
+        let frames = vec![msg("AA01", "noise", Direction::Rx)];
+        let r = with_stream(frames, 10, json!({
+            "timeoutMs": 120,
+            "stop": { "frames": 1 },
+            "startHex": "DEAD"
+        }));
+        assert_eq!(r["frameCount"], 0);
+        assert_eq!(r["startMatched"], false);
     }
 }

@@ -78,6 +78,19 @@ jobs:
           [ "${{ matrix.os }}" = "windows-latest" ] && EXT=".exe"
           mkdir -p out
           cp "rust/target/${{ matrix.target }}/release/uartd$EXT" "out/uartd$EXT"
+          cat <<'EOF' > out/README.txt
+SerialKit Standalone Binary (Zero Dependencies — No Node.js / Rust / Python Needed)
+
+Quick Start:
+  - Windows: Double-click uartd.exe (automatically starts the Web Console and opens your browser).
+  - macOS / Linux: Run `./uartd` or `./uartd hub --open` in Terminal.
+  - Diagnostics:   Run `./uartd doctor` to list detected serial ports & check OS permissions.
+  - MCP Server:    Point your AI client to this binary with args `["stdio"]`.
+
+Troubleshooting:
+  - Windows: If no COM port appears, use a data USB cable and install CH340 / CP2102 / FTDI driver.
+  - Linux:   Run `sudo usermod -aG dialout $USER` then log out and back in.
+EOF
           node -e "
             const { createHash } = require('node:crypto');
             const fs = require('node:fs');
@@ -92,7 +105,7 @@ jobs:
 
       - name: Platform npm package
         shell: bash
-        run: node scripts/build-platform-package.mjs --binary "out/uartd${{ matrix.os == 'windows-latest' && '.exe' || '' }}"
+        run: node scripts/build-platform-package.mjs --platform "${{ matrix.platform }}" --binary "out/uartd${{ matrix.os == 'windows-latest' && '.exe' || '' }}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -113,6 +126,27 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Verify version consistency
+        id: version
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          CARGO_VER=$(node -e "const t = require('node:fs').readFileSync('rust/Cargo.toml', 'utf8'); const m = t.match(/^version\s*=\s*\"([^\"]+)\"/m); if (!m) process.exit(1); console.log(m[1]);")
+          if [ "$PKG_VER" != "$CARGO_VER" ]; then
+            echo "version mismatch: package.json=$PKG_VER rust/Cargo.toml=$CARGO_VER" >&2
+            exit 1
+          fi
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${{ github.ref_name }}" != "v$PKG_VER" ]; then
+            echo "tag ${{ github.ref_name }} does not match package.json version v$PKG_VER" >&2
+            exit 1
+          fi
+          INPUT_VER="${{ inputs.version }}"
+          if [ -n "$INPUT_VER" ] && [ "$INPUT_VER" != "$PKG_VER" ]; then
+            echo "input version $INPUT_VER does not match package.json version $PKG_VER" >&2
+            exit 1
+          fi
+          echo "version=$PKG_VER" >> "$GITHUB_OUTPUT"
 
       - name: Build host package & pack npm tarball
         run: |
@@ -127,6 +161,7 @@ jobs:
       - name: Attach binaries and tarball to the release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', steps.version.outputs.version) }}
           files: |
             artifacts/*/uartd-*.zip
             artifacts/*/uartd-*.tar.gz
@@ -137,11 +172,17 @@ jobs:
       - name: Stage npm packages
         run: |
           mkdir -p staging
-          # Each artifact holds packages/<platform>/<name>/package.json
+          # Each artifact holds packages/<platform>/package.json
           for dir in artifacts/*/packages/*/; do
             name=$(node -p "require('./$dir/package.json').name")
             mkdir -p "staging/$name"
             cp -r "$dir"/. "staging/$name/"
+          done
+          for p in win32-x64 linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            if [ ! -f "staging/serialkit-uartd-$p/package.json" ]; then
+              echo "missing staged platform package: serialkit-uartd-$p" >&2
+              exit 1
+            fi
           done
           ls -R staging | head -40
 
@@ -150,9 +191,18 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > ~/.npmrc
+          publish_if_new() {
+            local dir="$1"
+            local name ver
+            name=$(node -p "require('./$dir/package.json').name")
+            ver=$(node -p "require('./$dir/package.json').version")
+            if npm view "${name}@${ver}" version >/dev/null 2>&1; then
+              echo "already published: ${name}@${ver}"
+              return 0
+            fi
+            npm publish "$dir" --access public
+          }
           for dir in staging/*/; do
-            npm publish "$dir" --access public || echo "skip $dir"
+            publish_if_new "$dir"
           done
-          npm run prepare:publish
-          npm publish dist-publish --access public
+          publish_if_new dist-publish

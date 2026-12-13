@@ -42,6 +42,7 @@ pub fn list_protocols() -> Vec<Value> {
     .collect()
 }
 
+#[allow(dead_code)]
 fn messages_json(messages: &[SerialMessage]) -> Vec<Value> {
     messages.iter().map(|m| {
         json!({
@@ -183,9 +184,11 @@ pub fn render_smoke_html(title: &str, result: &Value) -> String {
     )
 }
 
-pub fn write_report(path: &str, html: &str) -> Result<String, String> {
-    std::fs::write(path, html).map_err(|e| format!("cannot write {path}: {e}"))?;
-    Ok(path.to_string())
+pub fn write_report(requested: Option<&str>, default_name: &str, html: &str) -> Result<String, String> {
+    let resolved = crate::util::safe_output_path(requested, "reports", default_name, &["html", "htm"])?;
+    std::fs::write(&resolved, html)
+        .map_err(|e| format!("cannot write {}: {e}", resolved.display()))?;
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

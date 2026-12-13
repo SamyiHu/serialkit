@@ -100,8 +100,8 @@ profile 描述一台设备的串口参数、帧格式、命令表与判定规则
 DSH 内一致：
 
 ```bash
-mcp-uart                         # MCP 服务器（原生 uartd），stderr 打印地址
-npx mcp-uart-hub --port 8787     # 只起 Web 工作台
+serialkit                         # MCP 服务器（原生 uartd），stderr 打印地址
+npx serialkit-hub --port 8787     # 只起 Web 工作台（兼容别名 mcp-uart / mcp-uart-hub）
 ```
 
 浏览器打开打印出的地址即可，功能和面板一致。

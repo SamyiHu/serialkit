@@ -25,7 +25,6 @@ window.__ModuleLoader__.load({
     const PANEL_ID = 'uart'
     const FLOAT_ID = 'uart-float'
     const DOCK_ID = 'uart-dock'
-    const DOCK_OPEN_KEY = 'dsh-uart.dock-open'
     const DOCK_CHIP_KEY = 'dsh-uart.dock-chip'
     const DECODE_KEY = 'dsh-uart.decode'
     const DECODE_ENCODING_KEY = 'dsh-uart.decode-encoding'
@@ -250,7 +249,14 @@ window.__ModuleLoader__.load({
       if (panelInfoRequest === null) {
         panelInfoRequest = fetch(apiPath(`${ROUTE}/api/panel`), { credentials: 'same-origin' })
           .then((response) => (response.ok ? response.json() : null))
-          .catch(() => null)
+          .then((data) => {
+            if (data === null) panelInfoRequest = null
+            return data
+          })
+          .catch(() => {
+            panelInfoRequest = null
+            return null
+          })
       }
       return panelInfoRequest
     }
@@ -281,8 +287,11 @@ window.__ModuleLoader__.load({
     }
     function ConsoleMount({ locale, actions, dense = false }) {
       const hostRef = useRef(null)
+      const uiRef = useRef(null)
       const info = usePanelInfo()
       const externalUrl = info?.hubUrl ?? undefined
+      const externalUrlRef = useRef(externalUrl)
+      externalUrlRef.current = externalUrl
 
       useEffect(() => {
         if (hostRef.current === null) return undefined
@@ -290,12 +299,20 @@ window.__ModuleLoader__.load({
           root: hostRef.current,
           apiBase: `${ROUTE}/`,
           locale,
-          externalUrl,
+          externalUrl: externalUrlRef.current,
           actions,
           dense,
         })
-        return () => ui.destroy()
-      }, [locale, externalUrl, actions, dense])
+        uiRef.current = ui
+        return () => {
+          uiRef.current = null
+          ui.destroy()
+        }
+      }, [locale, actions, dense])
+
+      useEffect(() => {
+        uiRef.current?.setExternalUrl?.(externalUrl)
+      }, [externalUrl])
 
       return h('div', { ref: hostRef, style: { width: '100%', height: '100%', minHeight: 0, minWidth: 0, flex: '1 1 auto', alignSelf: 'stretch' } })
     }
@@ -347,6 +364,8 @@ window.__ModuleLoader__.load({
       const [measuredWidth, setMeasuredWidth] = useState(132)
       const hoverTimer = useRef(0)
       const drag = useRef(null)
+      const dragCleanup = useRef(null)
+      const [, bumpViewport] = useState(0)
       const posRef = useRef(pos)
       posRef.current = pos
       // Pixel position for this layout pass; the stored state is a fraction.
@@ -374,7 +393,15 @@ window.__ModuleLoader__.load({
         hoverTimer.current = setTimeout(() => setPeek(false), 200)
       }
 
-      useEffect(() => () => clearHover(), [])
+      useEffect(() => {
+        const onResize = () => bumpViewport((n) => n + 1)
+        window.addEventListener('resize', onResize)
+        return () => {
+          clearHover()
+          window.removeEventListener('resize', onResize)
+          if (typeof dragCleanup.current === 'function') dragCleanup.current()
+        }
+      }, [])
 
       // Size the capsule to its content: icon + label + arrow + 14px padding on
       // both sides. Measured instead of hardcoded so zh/en and font scaling all
@@ -405,9 +432,18 @@ window.__ModuleLoader__.load({
           start.current = clampBubble({ x: start.from.x + dx, y: start.from.y + dy })
           setPos(fractionFromBubble(start.current))
         }
-        const up = () => {
+        const cleanup = () => {
           window.removeEventListener('pointermove', move)
           window.removeEventListener('pointerup', up)
+          window.removeEventListener('pointercancel', cancel)
+          dragCleanup.current = null
+        }
+        const cancel = () => {
+          cleanup()
+          drag.current = null
+        }
+        const up = () => {
+          cleanup()
           const finished = drag.current
           drag.current = null
           if (finished === null || !finished.moved) {
@@ -417,8 +453,10 @@ window.__ModuleLoader__.load({
           // Persist as a viewport fraction so the orb tracks the window size.
           writeStorage(BUBBLE_POS_KEY, JSON.stringify(fractionFromBubble(finished.current)))
         }
+        dragCleanup.current = cancel
         window.addEventListener('pointermove', move)
         window.addEventListener('pointerup', up)
+        window.addEventListener('pointercancel', cancel)
       }, [])
 
       const label = zhLocale ? 'UART 串口' : 'UART serial'
@@ -531,6 +569,7 @@ window.__ModuleLoader__.load({
       const zhLocale = String(locale).toLowerCase().startsWith('zh')
       const [rect, setRect] = useState(loadRect)
       const drag = useRef(null)
+      const dragCleanup = useRef(null)
       const boxRef = useRef(null)
 
       const clamp = useCallback((next) => {
@@ -558,31 +597,54 @@ window.__ModuleLoader__.load({
             if (!base) return
             setRect(clamp({ ...base.rect, x: base.rect.x + (moveEvent.clientX - base.x), y: base.rect.y + (moveEvent.clientY - base.y) }))
           }
-          const up = () => {
+          const cleanup = () => {
             drag.current = null
             window.removeEventListener('pointermove', move)
             window.removeEventListener('pointerup', up)
+            window.removeEventListener('pointercancel', up)
+            dragCleanup.current = null
+          }
+          const up = () => {
+            cleanup()
             setRect((current) => {
               writeStorage(RECT_KEY, JSON.stringify(current))
               return current
             })
           }
+          dragCleanup.current = cleanup
           window.addEventListener('pointermove', move)
           window.addEventListener('pointerup', up)
+          window.addEventListener('pointercancel', up)
         },
         [clamp, rect],
       )
 
-      // Persist a resize made with the native handle.
+      useEffect(() => () => {
+        if (typeof dragCleanup.current === 'function') dragCleanup.current()
+      }, [])
+
+      // Sync & persist a resize made with the native CSS handle (debounced so
+      // dragging does not thrash localStorage or snap back to stale dimensions).
       useEffect(() => {
         const node = boxRef.current
         if (node === null || typeof ResizeObserver === 'undefined') return undefined
+        let saveTimer = 0
         const observer = new ResizeObserver(() => {
-          const next = { x: node.offsetLeft, y: node.offsetTop, w: node.offsetWidth, h: node.offsetHeight }
-          writeStorage(RECT_KEY, JSON.stringify(next))
+          const w = node.offsetWidth
+          const ht = node.offsetHeight
+          if (w <= 0 || ht <= 0) return
+          setRect((current) => (current.w === w && current.h === ht ? current : { ...current, w, h: ht }))
+          clearTimeout(saveTimer)
+          saveTimer = setTimeout(() => {
+            const next = { x: node.offsetLeft, y: node.offsetTop, w: node.offsetWidth, h: node.offsetHeight }
+            writeStorage(RECT_KEY, JSON.stringify(next))
+          }, 150)
         })
         observer.observe(node)
-        return () => observer.disconnect()
+        return () => {
+          clearTimeout(saveTimer)
+          observer.disconnect()
+        }
       }, [])
 
       // Shrinking the host window must not leave the console half off-screen.
@@ -661,6 +723,12 @@ window.__ModuleLoader__.load({
           }),
         ]
       }
+      useEffect(() => {
+        const btn = actions.current?.[0]
+        if (!btn) return
+        btn.textContent = zhLocale ? '悬浮窗' : 'Float'
+        btn.title = zhLocale ? '同时打开悬浮窗' : 'Open floating window'
+      }, [zhLocale])
       return h(ConsoleMount, { locale, actions: actions.current })
     }
 
@@ -710,13 +778,21 @@ window.__ModuleLoader__.load({
       return Uint8Array.from(out)
     }
 
+    const decoderCache = new Map()
+    function getCachedDecoder(encoding) {
+      const label = encoding === 'utf8' ? 'utf-8' : encoding
+      if (decoderCache.has(label)) return decoderCache.get(label)
+      const dec = new TextDecoder(label)
+      decoderCache.set(label, dec)
+      return dec
+    }
+
     function decodeFrameText(frame, pref) {
       const raw = String(frame.raw ?? '')
       if (pref.format === 'hex') return raw.replace(/(..)/g, '$1 ').trim()
       let text = frame.data
       try {
-        const decoder = new TextDecoder(pref.encoding === 'utf8' ? 'utf-8' : pref.encoding)
-        text = decoder.decode(bytesOfHex(raw))
+        text = getCachedDecoder(pref.encoding).decode(bytesOfHex(raw))
       } catch {
         /* keep the Hub's decoding */
       }
@@ -747,6 +823,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
       const previewRef = useRef(null)
+      const dockWrapRef = useRef(null)
       const followPreview = useRef(true)
       const [follow] = useDockFollow()
 
@@ -765,9 +842,10 @@ window.__ModuleLoader__.load({
           const data = await response.json()
           const list = Array.isArray(data?.ports) ? data.ports : []
           setPorts(list)
-          setSelectedPort((current) => current || list[0]?.path || '')
+          setSelectedPort((current) => (list.some((p) => p.path === current) ? current : (list[0]?.path || '')))
         } catch {
           setPorts([])
+          setSelectedPort('')
         }
       }
 
@@ -797,7 +875,13 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError('')
         try {
-          await fetch(apiPath(`${ROUTE}/api/disconnect`), { method: 'POST', credentials: 'same-origin' })
+          const response = await fetch(apiPath(`${ROUTE}/api/disconnect`), {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: '{}',
+          })
+          if (!response.ok) throw new Error(`HTTP ${response.status}`)
           setStatus({ connected: false, label: zhLocale ? '未连接' : 'not connected', rate: 0 })
         } catch (err) {
           setError(String(err?.message ?? err))
@@ -806,17 +890,35 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // Close dock preview on Escape or click outside.
+      useEffect(() => {
+        if (!peek) return undefined
+        const onKey = (event) => { if (event.key === 'Escape') setPeek(false) }
+        const onDown = (event) => {
+          if (dockWrapRef.current && event.target instanceof Node && !dockWrapRef.current.contains(event.target)) {
+            setPeek(false)
+          }
+        }
+        window.addEventListener('keydown', onKey)
+        document.addEventListener('pointerdown', onDown)
+        return () => {
+          window.removeEventListener('keydown', onKey)
+          document.removeEventListener('pointerdown', onDown)
+        }
+      }, [peek])
+
       // Port list only matters while the card shows the connect row.
       useEffect(() => {
         if (peek && !status.connected) loadPorts()
       }, [peek, status.connected])
 
-      // Lightweight receive preview: only polled while the card is open.
+      // Lightweight receive preview: only polled while the card is open & tab visible.
       useEffect(() => {
         if (!peek) return undefined
         followPreview.current = true
         let stopped = false
         const load = async () => {
+          if (document.hidden) return
           try {
             const response = await fetch(apiPath(`${ROUTE}/api/frames?limit=12`), { credentials: 'same-origin' })
             const data = await response.json()
@@ -849,6 +951,7 @@ window.__ModuleLoader__.load({
         let lastAt = Date.now()
 
         const tick = async () => {
+          if (document.hidden) return
           try {
             const response = await fetch(apiPath(`${ROUTE}/api/status`), { credentials: 'same-origin' })
             if (!response.ok) throw new Error(String(response.status))
@@ -1049,7 +1152,7 @@ window.__ModuleLoader__.load({
 
       return h(
         'div',
-        { style: { position: 'relative', marginTop: '2px', minWidth: 0 } },
+        { ref: dockWrapRef, style: { position: 'relative', marginTop: '2px', minWidth: 0 } },
         h(
           'div',
           {
@@ -1078,6 +1181,7 @@ window.__ModuleLoader__.load({
             'button',
             {
               type: 'button',
+              'aria-expanded': peek ? 'true' : 'false',
               onClick: () => setPeek((value) => !value),
               title: zhLocale ? '查看最近的接收数据' : 'Recent received data',
               style: { border: '0', background: 'transparent', padding: '0', cursor: 'pointer', color: 'inherit', fontSize: '11px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0, fontVariantNumeric: 'tabular-nums' },
@@ -1128,6 +1232,7 @@ window.__ModuleLoader__.load({
           {
             type: 'button',
             role: 'switch',
+            'aria-label': title,
             'data-uart-switch': testId,
             'aria-checked': checked ? 'true' : 'false',
             onClick: () => onChange(!checked),

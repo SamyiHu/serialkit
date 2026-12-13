@@ -13,7 +13,7 @@
  * `npm install` does not try to fetch platform packages that are not published
  * yet.
  */
-import { cpSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { cpSync, chmodSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -24,12 +24,31 @@ const PLATFORMS = ['win32-x64', 'linux-x64', 'linux-arm64', 'darwin-x64', 'darwi
 const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 const version = pkg.version
 
+const REQUIRED_BUILT = [
+  'dist/hub/public/index.html',
+  'dist/hub/public/uart-ui.js',
+  'dsh-plugin/client.js',
+]
+for (const rel of REQUIRED_BUILT) {
+  if (!existsSync(join(ROOT, rel))) {
+    console.error(`missing built asset "${rel}" — run "npm run build" before prepare:publish`)
+    process.exit(1)
+  }
+}
+
 if (existsSync(OUT)) rmSync(OUT, { recursive: true, force: true })
 mkdirSync(OUT, { recursive: true })
 
+// Stage only the JS bin wrappers — never vendor local native binaries under
+// bin/<os>-<arch>/ into the platform-independent host package.
+const BIN_WRAPPERS = [
+  'bin/mcp-uart.mjs',
+  'bin/mcp-uart-hub.mjs',
+]
+
 const STAGE_ENTRIES = [
   'dist',
-  'bin',
+  ...BIN_WRAPPERS,
   'scripts/ensure-uartd.mjs',
   'README.md',
   'README.zh-CN.md',
@@ -51,6 +70,16 @@ for (const entry of STAGE_ENTRIES) {
   const to = join(OUT, entry)
   mkdirSync(dirname(to), { recursive: true })
   cpSync(from, to, { recursive: true })
+}
+
+// Enforce LF line endings on CLI entrypoints so packing on Windows never ships
+// a `#!/usr/bin/env node\r` shebang that fails on Linux/macOS.
+for (const wrapper of BIN_WRAPPERS) {
+  const file = join(OUT, wrapper)
+  if (!existsSync(file)) continue
+  const content = readFileSync(file, 'utf8').replace(/\r\n/g, '\n')
+  writeFileSync(file, content)
+  if (process.platform !== 'win32') chmodSync(file, 0o755)
 }
 
 const optionalDependencies = {}

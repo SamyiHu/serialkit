@@ -12,10 +12,31 @@ Cross-harness Serial workbench and MCP server for AI agents — works as a DSH p
 
 The runtime is a native Rust daemon (`uartd`) with zero Node runtime dependencies.
 
-## Install
+## Quick Start (Zero-Environment Friendly)
+
+### Option 1 — Zero dependencies (no Node.js, Rust, or Python needed)
+
+Download the standalone binary archive for your OS from [GitHub Releases](https://github.com/SamyiHu/serialkit/releases/latest):
+
+- **Windows**: unzip `uartd-win32-x64.zip` and **double-click `uartd.exe`** — the Web Console opens automatically in your browser.
+- **macOS / Linux**: unzip and run `./uartd` (or `./uartd hub --open`).
+- **MCP without Node.js**: point your MCP client directly to `"command": "/path/to/uartd", "args": ["stdio"]`.
+
+### Option 2 — With Node.js (`>= 18`, zero compile)
+
+Try immediately without global install:
+
+```bash
+npx -y serialkit hub --open
+```
+
+Or install globally:
 
 ```bash
 npm install -g serialkit
+serialkit doctor            # verify binary, serial ports & OS permissions
+serialkit hub --open        # launch Web Console in your browser
+serialkit config            # print copy-paste MCP JSON for Claude / Cursor / VS Code
 ```
 
 Inside DSH (DeepSeek Harness):
@@ -24,33 +45,40 @@ Inside DSH (DeepSeek Harness):
 dsh plugin --profile desktop add serialkit
 ```
 
-The daemon ships as one small package per platform (`optionalDependencies`), so
-nothing is compiled on install.
+The daemon ships as one prebuilt package per platform (`optionalDependencies`), so nothing is compiled on install (Windows ARM64 automatically falls back to the x64 build via native emulation).
 
 | Platform | Package |
 |---|---|
-| Windows x64 | `serialkit-uartd-win32-x64` |
+| Windows x64 / arm64 | `serialkit-uartd-win32-x64` |
 | Linux x64 / arm64 (static) | `serialkit-uartd-linux-*` |
 | macOS Intel / Apple silicon | `serialkit-uartd-darwin-*` |
 
 From source: `npm run build && npm run build:rust`.
 
-Linux needs serial permission: `sudo usermod -aG dialout $USER`, then log in again.
+### OS Serial Setup & Troubleshooting
+
+- **Windows**: Use a data-capable USB cable (not charge-only). If Device Manager shows a warning icon, install the USB-UART driver (CH340 / CP2102 / FTDI). If opening a port says `Access is denied`, close other serial monitors holding that COM port.
+- **Linux**: Grant serial port access with `sudo usermod -aG dialout $USER`, then log out and back in.
+- **Diagnostics**: Run `serialkit doctor` (or `./uartd doctor`) to check detected ports and permissions.
 
 ## Use it from an MCP client
+
+Run `serialkit config` (or `serialkit config claude` / `cursor` / `vscode` / `windsurf`) to print ready-to-paste JSON, or use:
 
 ```json
 {
   "mcpServers": {
-    "serial": { "command": "serialkit", "args": [] }
+    "serial": { "command": "npx", "args": ["-y", "serialkit"] }
   }
 }
 ```
 
+(If installed globally with `npm i -g serialkit`, `"command": "serialkit", "args": []` starts even faster.)
+
 Web console without an MCP client:
 
 ```bash
-serialkit-hub --port 8787     # open http://127.0.0.1:8787
+serialkit-hub --open          # opens http://127.0.0.1:8787
 ```
 
 ## Tools

@@ -8,4 +8,6 @@ import { createUartUi } from './uart-ui.js'
 
 const root = document.getElementById('uart-app')
 const locale = (navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en'
+document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en'
+document.title = locale === 'zh' ? 'SerialKit 串口工作台' : 'SerialKit'
 createUartUi({ root, apiBase: './', locale })

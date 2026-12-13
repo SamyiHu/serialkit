@@ -15,11 +15,11 @@
         "en": "Cross-harness Serial workbench (DSH plugin · Web console · MCP server): live frame tape, waveform plotter, protocol dissector, auto-responder, reset macros, and Agent tools.",
         "zh": "跨端串口工作台（DSH 插件 · Web 控制台 · MCP 服务）：实时帧带、多通道波形图、高亮与二进制字段解码、自动应答、复位宏与 Agent 工具。"
       },
-      "icon": "https://raw.githubusercontent.com/SamyiHu/mcp-uart/master/dsh-plugin/icon.svg",
+      "icon": "https://raw.githubusercontent.com/SamyiHu/serialkit/master/dsh-plugin/icon.svg",
       "author": "SamyiHu",
-      "homepage": "https://github.com/SamyiHu/mcp-uart",
+      "homepage": "https://github.com/SamyiHu/serialkit",
       "repository": {
-        "url": "https://github.com/SamyiHu/mcp-uart"
+        "url": "https://github.com/SamyiHu/serialkit"
       },
       "metadata": {
         "category": "tools",
@@ -34,7 +34,7 @@
       },
       "versions": [
         {
-          "version": "0.3.0",
+          "version": "0.3.1",
           "publishTimestamp": 1796700700,
           "source": {
             "type": "npm",

@@ -4,7 +4,7 @@ Cross-harness Serial workbench — works as a **DSH plugin**, a **standalone Web
 
 Open the full workbench from the sidebar **Serial** panel, or click the bottom-right floating orb from any page; configure the orb, dock strip, and Agent tools below.
 
-[Get Started](https://github.com/SamyiHu/mcp-uart/blob/master/README.md) · [Documentation](https://github.com/SamyiHu/mcp-uart/blob/master/dsh-plugin/docs/DETAIL.md) · [Report Issue](https://github.com/SamyiHu/mcp-uart/issues)
+[Get Started](https://github.com/SamyiHu/serialkit/blob/master/README.md) · [Documentation](https://github.com/SamyiHu/serialkit/blob/master/dsh-plugin/docs/DETAIL.md) · [Report Issue](https://github.com/SamyiHu/serialkit/issues)
 
 ![SerialKit monitor workbench: live frame tape, highlight rules, checksums, and binary field dissector](preview-monitor.png)
 

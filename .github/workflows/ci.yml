@@ -94,9 +94,9 @@ jobs:
         shell: bash
         run: |
           if [ -n "${{ matrix.target }}" ]; then
-            node scripts/build-platform-package.mjs --binary "rust/target/${{ matrix.target }}/release/uartd${{ matrix.os == 'windows-latest' && '.exe' || '' }}"
+            node scripts/build-platform-package.mjs --platform "${{ matrix.platform }}" --binary "rust/target/${{ matrix.target }}/release/uartd${{ matrix.os == 'windows-latest' && '.exe' || '' }}"
           else
-            node scripts/build-platform-package.mjs
+            node scripts/build-platform-package.mjs --platform "${{ matrix.platform }}"
           fi
 
       - uses: actions/upload-artifact@v4

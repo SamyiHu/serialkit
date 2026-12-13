@@ -4,7 +4,7 @@
 
 通过左侧边栏「串口」打开主工作台，或点右下角悬浮球在任意页面随手唤起；在下方即可独立配置悬浮球、底栏状态条与 Agent 工具。
 
-[开始使用](https://github.com/SamyiHu/mcp-uart/blob/master/README.zh-CN.md) · [完整文档](https://github.com/SamyiHu/mcp-uart/blob/master/dsh-plugin/docs/DETAIL.md) · [反馈问题](https://github.com/SamyiHu/mcp-uart/issues)
+[开始使用](https://github.com/SamyiHu/serialkit/blob/master/README.zh-CN.md) · [完整文档](https://github.com/SamyiHu/serialkit/blob/master/dsh-plugin/docs/DETAIL.md) · [反馈问题](https://github.com/SamyiHu/serialkit/issues)
 
 ![SerialKit 监视工作台：实时帧带、规则高亮、校验和与二进制字段解码](preview-monitor.png)
 

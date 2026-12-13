@@ -8,8 +8,9 @@
 //! Keeping the transport hand rolled avoids a heavy async runtime for what is
 //! a line-oriented loop.
 
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
@@ -21,15 +22,12 @@ use crate::monitor::MonitorRegistry;
 
 pub fn serve(manager: Arc<SerialManager>) -> std::io::Result<()> {
     // MCP stdio has its own serial stack (and its own Orchestrator sessions) — it is a
-    // separate process from the Hub. Load the shipped profiles from the repo.
-    let profiles_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("src")
-        .join("orchestrator")
-        .join("profiles");
+    // separate process from the Hub. Resolve profiles dynamically so prebuilt npm
+    // binaries locate shipped profiles without relying on compile-time paths.
+    let profiles_dir = crate::util::resolve_profiles_dir();
     let orchestrator = OrchestratorManager::new(manager.clone(), &profiles_dir);
     let monitors = MonitorRegistry::new();
+    let orch_owned_ports: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
 
@@ -50,7 +48,11 @@ pub fn serve(manager: Arc<SerialManager>) -> std::io::Result<()> {
             }
         };
 
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        // JSON-RPC 2.0: messages without an `id` field are notifications and must
+        // never receive a response (e.g. notifications/initialized, notifications/cancelled).
+        let Some(id) = request.get("id").cloned() else {
+            continue;
+        };
         let method = request.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = request.get("params").cloned().unwrap_or(json!({}));
 
@@ -64,12 +66,16 @@ pub fn serve(manager: Arc<SerialManager>) -> std::io::Result<()> {
                     "serverInfo": { "name": "uartd", "version": env!("CARGO_PKG_VERSION") }
                 }
             })),
-            "notifications/initialized" => None,
+            "ping" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            })),
             "tools/list" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tool_schemas() } })),
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match call_tool(&manager, &orchestrator, &monitors, name, &args) {
+                match call_tool(&manager, &orchestrator, &monitors, &orch_owned_ports, name, &args) {
                     Ok(text) => Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -94,6 +100,9 @@ pub fn serve(manager: Arc<SerialManager>) -> std::io::Result<()> {
             let _ = stdout.flush();
         }
     }
+    // Graceful cleanup when the MCP client closes stdin.
+    monitors.stop_all();
+    manager.close_all();
     Ok(())
 }
 
@@ -109,18 +118,27 @@ fn serial_parameters() -> Value {
                 "enum": ["list_ports","open","close","write","read","capture","timeline","extract","wait","wait_frame","start_monitor","stop_monitor","status","reconfigure","list_encodings","list_protocols","set_signals","configure"],
                 "description": "Operation to run."
             },
+            "connectionId": { "type": "string", "description": "Optional connection id (defaults to active open connection)." },
             "path": { "type": "string", "description": "Serial port, e.g. COM6 or /dev/ttyUSB0." },
             "baudRate": { "type": "integer", "description": "Baud rate (default 115200)." },
+            "dataBits": { "type": "integer", "enum": [5, 6, 7, 8] },
+            "stopBits": { "type": "integer", "enum": [1, 2] },
+            "parity": { "type": "string", "enum": ["none", "odd", "even"] },
             "data": { "type": "string", "description": "Payload to send." },
             "encoding": { "type": "string", "description": "utf8 | gbk | gb18030 | big5 | shift_jis | euc-kr | latin1 | hex | base64." },
             "protocol": { "type": "string", "enum": ["line","raw","delimiter","modbus-rtu","hex-frame","slip"] },
+            "delimiter": { "type": "string", "description": "Hex delimiter bytes for protocol=delimiter." },
+            "frameStart": { "type": "string", "description": "Hex start marker for protocol=hex-frame." },
+            "frameEnd": { "type": "string", "description": "Hex end marker for protocol=hex-frame." },
+            "bufferSize": { "type": "integer", "description": "Ring buffer frame capacity." },
             "count": { "type": "integer", "description": "How many recent frames to return." },
             "direction": { "type": "string", "enum": ["all","rx","tx"] },
             "dtr": { "type": "boolean" },
             "rts": { "type": "boolean" },
             "break": { "type": "boolean" },
-            "timeoutMs": { "type": "integer", "description": "capture: hard upper bound (ms)." },
-            "silenceMs": { "type": "integer", "description": "capture: stop after this much RX silence." },
+            "timeoutMs": { "type": "integer", "description": "capture/wait: hard upper bound (ms)." },
+            "silenceMs": { "type": "integer", "description": "capture/wait: stop after this much RX silence." },
+            "silenceTimeout": { "type": "integer", "description": "Alias for silenceMs on action=wait." },
             "send": { "type": "object", "description": "capture: optional trigger written at t0, e.g. {data, encoding}." },
             "filter": { "type": "object", "description": "capture: direction/matchHex/matchText/minLength/maxLength." },
             "stop": { "type": "object", "description": "capture: bytes/frames/untilHex/untilText conditions (first match wins)." },
@@ -129,10 +147,11 @@ fn serial_parameters() -> Value {
             "steps": { "type": "array", "items": { "type": "object" }, "description": "timeline: [{atMs, send|signals|mark|wait}] executed on one clock." },
             "tailMs": { "type": "integer", "description": "timeline: keep collecting this long after the last step." },
             "path_spec": { "type": "string", "description": "extract: field path, e.g. last.raw / rxHex / messages[-1].data." },
-            "logPath": { "type": "string", "description": "start_monitor: output log path." },
+            "pathSpec": { "type": "string", "description": "Alias for path_spec on action=extract." },
+            "logPath": { "type": "string", "description": "start_monitor: output log path (confined to logs/temp dir)." },
             "matchHex": { "type": "string", "description": "wait/wait_frame: keep frames whose raw hex contains this." },
             "matchText": { "type": "string", "description": "wait/wait_frame: keep frames whose text contains this." },
-            "timeout": { "type": "integer", "description": "wait_frame: timeout in ms (default 5000)." }
+            "timeout": { "type": "integer", "description": "wait/wait_frame: timeout in ms (default 5000)." }
         },
         "required": ["action"],
         "additionalProperties": false
@@ -148,11 +167,14 @@ fn orchestrator_parameters() -> Value {
                 "enum": ["list","connect","disconnect","run","sequence","smoke","status"],
                 "description": "Operation to run."
             },
+            "connectionId": { "type": "string" },
             "profile": { "type": "string", "description": "Profile name." },
             "path": { "type": "string" },
             "baudRate": { "type": "integer" },
+            "closePort": { "type": "boolean", "description": "disconnect: also close the underlying serial port." },
             "name": { "type": "string", "description": "Command name for action=run." },
             "actions": { "type": "array", "items": { "type": "object" }, "description": "Action list for action=sequence." },
+            "steps": { "type": "array", "items": { "type": "object" }, "description": "Alias for actions on action=sequence." },
             "options": { "type": "object", "description": "totalBudgetMs / abortOnError / captureFrames." },
             "includeLowPower": { "type": "boolean" }
         },
@@ -170,13 +192,16 @@ fn view_parameters() -> Value {
                 "enum": ["panel","frames","history","ports","visualize","visualize_smoke"],
                 "description": "Operation to run."
             },
+            "connectionId": { "type": "string" },
+            "count": { "type": "integer" },
             "limit": { "type": "integer" },
             "offset": { "type": "integer" },
             "text": { "type": "string" },
             "hex": { "type": "string" },
             "direction": { "type": "string", "enum": ["all","rx","tx"] },
-            "outputPath": { "type": "string", "description": "visualize: output .html path." },
-            "title": { "type": "string", "description": "visualize: report title." }
+            "outputPath": { "type": "string", "description": "visualize: output .html path (confined to reports/temp dir)." },
+            "title": { "type": "string", "description": "visualize: report title." },
+            "result": { "type": "object", "description": "visualize_smoke: smoke result object returned by uart_orchestrator(smoke)." }
         },
         "required": ["action"],
         "additionalProperties": false
@@ -206,19 +231,26 @@ fn tool_schemas() -> Vec<Value> {
     ]
 }
 
-fn call_tool(manager: &Arc<SerialManager>, orchestrator: &Arc<OrchestratorManager>, monitors: &Arc<MonitorRegistry>, name: &str, args: &Value) -> Result<String, String> {
+fn call_tool(
+    manager: &Arc<SerialManager>,
+    orchestrator: &Arc<OrchestratorManager>,
+    monitors: &Arc<MonitorRegistry>,
+    orch_owned_ports: &Mutex<HashSet<String>>,
+    name: &str,
+    args: &Value,
+) -> Result<String, String> {
     match name {
-        "uart_serial" => call_serial(manager, monitors, args),
-        "uart_orchestrator" => call_orchestrator(orchestrator, args),
-        "uart_view" => call_view(manager, monitors, args),
+        "uart_serial" => call_serial(manager, orchestrator, monitors, args),
+        "uart_orchestrator" => call_orchestrator(manager, orchestrator, orch_owned_ports, args),
+        "uart_view" => call_view(manager, orchestrator, monitors, args),
         // Accept the old flat names too, so any stale caller keeps working.
-        "serial_list_ports" => call_serial(manager, monitors, &json!({"action":"list_ports"})),
-        "serial_open" => call_serial(manager, monitors, &json!({"action":"open","path":args.get("path").cloned().unwrap_or(Value::Null),"baudRate":args.get("baudRate").cloned().unwrap_or(Value::Null)})),
-        "serial_write" => call_serial(manager, monitors, &json!({"action":"write","data":args.get("data").cloned().unwrap_or(Value::Null),"encoding":args.get("encoding").cloned().unwrap_or(Value::Null)})),
-        "serial_read" => call_serial(manager, monitors, &json!({"action":"read","count":args.get("count").cloned().unwrap_or(Value::Null)})),
-        "serial_status" => call_serial(manager, monitors, &json!({"action":"status"})),
-        "serial_close" => call_serial(manager, monitors, &json!({"action":"close"})),
-        "serial_set_signals" => call_serial(manager, monitors, &json!({"action":"set_signals","dtr":args.get("dtr").cloned().unwrap_or(Value::Null),"rts":args.get("rts").cloned().unwrap_or(Value::Null),"break":args.get("break").cloned().unwrap_or(Value::Null)})),
+        "serial_list_ports" => call_serial(manager, orchestrator, monitors, &json!({"action":"list_ports"})),
+        "serial_open" => call_serial(manager, orchestrator, monitors, &json!({"action":"open","path":args.get("path").cloned().unwrap_or(Value::Null),"baudRate":args.get("baudRate").cloned().unwrap_or(Value::Null)})),
+        "serial_write" => call_serial(manager, orchestrator, monitors, &json!({"action":"write","data":args.get("data").cloned().unwrap_or(Value::Null),"encoding":args.get("encoding").cloned().unwrap_or(Value::Null)})),
+        "serial_read" => call_serial(manager, orchestrator, monitors, &json!({"action":"read","count":args.get("count").cloned().unwrap_or(Value::Null)})),
+        "serial_status" => call_serial(manager, orchestrator, monitors, &json!({"action":"status"})),
+        "serial_close" => call_serial(manager, orchestrator, monitors, &json!({"action":"close"})),
+        "serial_set_signals" => call_serial(manager, orchestrator, monitors, &json!({"action":"set_signals","dtr":args.get("dtr").cloned().unwrap_or(Value::Null),"rts":args.get("rts").cloned().unwrap_or(Value::Null),"break":args.get("break").cloned().unwrap_or(Value::Null)})),
         other => Err(format!("Unknown tool: {other}")),
     }
 }
@@ -232,7 +264,19 @@ fn active_id(manager: &Arc<SerialManager>) -> Result<String, String> {
         .ok_or_else(|| "Not connected".into())
 }
 
-fn call_serial(manager: &Arc<SerialManager>, monitors: &Arc<MonitorRegistry>, args: &Value) -> Result<String, String> {
+fn resolve_conn_id(manager: &Arc<SerialManager>, args: &Value) -> Result<String, String> {
+    match args.get("connectionId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        Some(s) => Ok(s.to_string()),
+        None => active_id(manager),
+    }
+}
+
+fn call_serial(
+    manager: &Arc<SerialManager>,
+    orchestrator: &Arc<OrchestratorManager>,
+    monitors: &Arc<MonitorRegistry>,
+    args: &Value,
+) -> Result<String, String> {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     match action {
         "list_ports" => {
@@ -251,18 +295,29 @@ fn call_serial(manager: &Arc<SerialManager>, monitors: &Arc<MonitorRegistry>, ar
             let mut config = SerialConfig::default();
             config.path = path.to_string();
             if let Some(v) = args.get("baudRate").and_then(|v| v.as_u64()) { config.baud_rate = v as u32; }
+            if let Some(v) = args.get("dataBits").and_then(|v| v.as_u64()) { config.data_bits = v as u8; }
+            if let Some(v) = args.get("stopBits").and_then(|v| v.as_u64()) { config.stop_bits = v as u8; }
+            if let Some(v) = args.get("parity").and_then(|v| v.as_str()) { config.parity = v.to_string(); }
             if let Some(v) = args.get("encoding").and_then(|v| v.as_str()) { config.encoding = v.to_string(); }
             if let Some(v) = args.get("protocol").and_then(|v| v.as_str()) { config.protocol = v.to_string(); }
+            if let Some(v) = args.get("delimiter").and_then(|v| v.as_str()) { config.delimiter = Some(v.to_string()); }
+            if let Some(v) = args.get("frameStart").and_then(|v| v.as_str()) { config.frame_start = Some(v.to_string()); }
+            if let Some(v) = args.get("frameEnd").and_then(|v| v.as_str()) { config.frame_end = Some(v.to_string()); }
+            if let Some(v) = args.get("bufferSize").and_then(|v| v.as_u64()) { config.buffer_size = (v as usize).clamp(1, 50_000); }
+            if let Some(v) = args.get("dtr").and_then(|v| v.as_bool()) { config.dtr = v; }
+            if let Some(v) = args.get("rts").and_then(|v| v.as_bool()) { config.rts = v; }
             let (id, info) = manager.open(config)?;
             Ok(format!("opened {id} on {} @ {}", info.config.path, info.config.baud_rate))
         }
         "close" => {
-            let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| active_id(manager).unwrap_or_default());
+            let id = resolve_conn_id(manager, args)?;
+            monitors.stop_if_running(&id);
+            orchestrator.detach_connection(&id);
             manager.close(&id)?;
             Ok(format!("closed {id}"))
         }
         "write" => {
-            let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| active_id(manager).unwrap_or_default());
+            let id = resolve_conn_id(manager, args)?;
             let data = args.get("data").and_then(|v| v.as_str()).unwrap_or("");
             if data.is_empty() { return Err("data is required".into()); }
             let encoding = args.get("encoding").and_then(|v| v.as_str());
@@ -270,17 +325,20 @@ fn call_serial(manager: &Arc<SerialManager>, monitors: &Arc<MonitorRegistry>, ar
             Ok(format!("wrote {written} bytes  HEX: {raw}"))
         }
         "read" => {
-            let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| active_id(manager).unwrap_or_default());
+            let id = resolve_conn_id(manager, args)?;
             let count = args.get("count").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(50).min(500);
-            let messages = manager.messages(&id, Some(count));
+            let mut messages = manager.messages(&id, Some(count));
+            if let Some(dir) = args.get("direction").and_then(|v| v.as_str()) {
+                if dir != "all" {
+                    let want = if dir == "tx" { crate::model::Direction::Tx } else { crate::model::Direction::Rx };
+                    messages.retain(|m| m.direction == want);
+                }
+            }
             if messages.is_empty() { return Ok("No frames buffered.".into()); }
             Ok(messages.iter().map(frame_line).collect::<Vec<_>>().join("\n"))
         }
         "capture" => {
-            let id = match args.get("connectionId").and_then(|v| v.as_str()) {
-                Some(s) => s.to_string(),
-                None => active_id(manager)?,
-            };
+            let id = resolve_conn_id(manager, args)?;
             let mut params = json!({});
             if let Some(v) = args.get("timeoutMs") { params["timeoutMs"] = v.clone(); }
             if let Some(v) = args.get("silenceMs") { params["silenceMs"] = v.clone(); }
@@ -294,9 +352,7 @@ fn call_serial(manager: &Arc<SerialManager>, monitors: &Arc<MonitorRegistry>, ar
             Ok(format_capture(&result))
         }
         "timeline" => {
-            let id = match args.get("connectionId").and_then(|v| v.as_str()) {
-                Some(s) => s.to_string(), None => active_id(manager)?,
-            };
+            let id = resolve_conn_id(manager, args)?;
             let mut params = json!({});
             for key in ["steps", "timeoutMs", "tailMs", "includeTx"] {
                 if let Some(v) = args.get(key) { params[key] = v.clone(); }
@@ -305,13 +361,13 @@ fn call_serial(manager: &Arc<SerialManager>, monitors: &Arc<MonitorRegistry>, ar
             Ok(format_timeline(&result))
         }
         "extract" => {
-            let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string())
-                .unwrap_or_else(|| active_id(manager).unwrap_or_default());
-            let path = args.get("path_spec").or_else(|| args.get("path"))
-                .and_then(|v| v.as_str()).ok_or("path is required")?;
+            let id = resolve_conn_id(manager, args)?;
+            let path = args.get("path_spec")
+                .or_else(|| args.get("pathSpec"))
+                .or_else(|| args.get("path"))
+                .and_then(|v| v.as_str())
+                .ok_or("path_spec is required")?;
             let mut messages = manager.messages(&id, None);
-            // sinceLastRead is handled by the caller via read cursor; here we
-            // simply extract from the live buffer (the Node cursor is per-tool).
             if let Some(dir) = args.get("direction").and_then(|v| v.as_str()) {
                 if dir != "all" {
                     let want = if dir == "tx" { crate::model::Direction::Tx } else { crate::model::Direction::Rx };
@@ -322,11 +378,16 @@ fn call_serial(manager: &Arc<SerialManager>, monitors: &Arc<MonitorRegistry>, ar
             Ok(format!("{path} = {value}"))
         }
         "wait" | "wait_frame" => {
-            let id = match args.get("connectionId").and_then(|v| v.as_str()) {
-                Some(s) => s.to_string(), None => active_id(manager)?,
-            };
-            let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(5000);
-            let silence = args.get("silenceTimeout").and_then(|v| v.as_u64()).unwrap_or(500).min(timeout);
+            let id = resolve_conn_id(manager, args)?;
+            let timeout = args.get("timeout")
+                .or_else(|| args.get("timeoutMs"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5000);
+            let silence = args.get("silenceMs")
+                .or_else(|| args.get("silenceTimeout"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(500)
+                .min(timeout);
             let mut stop = json!({});
             if action == "wait_frame" { stop["frames"] = json!(1); }
             let mut params = json!({
@@ -334,22 +395,23 @@ fn call_serial(manager: &Arc<SerialManager>, monitors: &Arc<MonitorRegistry>, ar
                 "stop": stop,
             });
             if action == "wait" { params["silenceMs"] = json!(silence); }
-            if let Some(v) = args.get("matchHex") { params["filter"] = json!({"matchHex": v}); }
-            if let Some(v) = args.get("matchText") { params["filter"] = json!({"matchText": v}); }
+            let mut filter = serde_json::Map::new();
+            if let Some(v) = args.get("matchHex") { filter.insert("matchHex".into(), v.clone()); }
+            if let Some(v) = args.get("matchText") { filter.insert("matchText".into(), v.clone()); }
+            if let Some(v) = args.get("direction") { filter.insert("direction".into(), v.clone()); }
+            if !filter.is_empty() {
+                params["filter"] = Value::Object(filter);
+            }
             let result = crate::capture::capture(manager, &id, &params)?;
             Ok(format_capture(&result))
         }
         "start_monitor" => {
-            let id = match args.get("connectionId").and_then(|v| v.as_str()) {
-                Some(s) => s.to_string(), None => active_id(manager)?,
-            };
+            let id = resolve_conn_id(manager, args)?;
             let path = monitors.start(manager, &id, args.get("logPath").and_then(|v| v.as_str()))?;
             Ok(format!("Monitor log: {path}\nStop with action=stop_monitor."))
         }
         "stop_monitor" => {
-            let id = match args.get("connectionId").and_then(|v| v.as_str()) {
-                Some(s) => s.to_string(), None => active_id(manager)?,
-            };
+            let id = resolve_conn_id(manager, args)?;
             let info = monitors.stop(&id)?;
             Ok(format!(
                 "Monitor stopped: {} ({} messages, {}ms)",
@@ -366,13 +428,12 @@ fn call_serial(manager: &Arc<SerialManager>, monitors: &Arc<MonitorRegistry>, ar
             let protos = crate::mcp_extra::list_protocols();
             Ok(protos.iter().map(|p| format!("  {:<14} — {}", p["name"].as_str().unwrap_or(""), p["description"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n"))
         }
-        "reconfigure" => {
-            let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string())
-                .unwrap_or_else(|| active_id(manager).unwrap_or_default());
+        "reconfigure" | "configure" => {
+            let id = resolve_conn_id(manager, args)?;
             let mut updates = json!({});
-            if let Some(v) = args.get("encoding") { updates["encoding"] = v.clone(); }
-            if let Some(v) = args.get("protocol") { updates["protocol"] = v.clone(); }
-            if let Some(v) = args.get("baudRate") { updates["baudRate"] = v.clone(); }
+            for key in ["encoding", "protocol", "baudRate", "delimiter", "frameStart", "frameEnd"] {
+                if let Some(v) = args.get(key) { updates[key] = v.clone(); }
+            }
             manager.reconfigure(&id, &updates)?;
             Ok(format!("reconfigured: {updates}"))
         }
@@ -387,21 +448,12 @@ fn call_serial(manager: &Arc<SerialManager>, monitors: &Arc<MonitorRegistry>, ar
             Ok(lines.join("\n"))
         }
         "set_signals" => {
-            let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| active_id(manager).unwrap_or_default());
+            let id = resolve_conn_id(manager, args)?;
             manager.set_signals(&id,
                 args.get("break").and_then(|v| v.as_bool()),
                 args.get("dtr").and_then(|v| v.as_bool()),
                 args.get("rts").and_then(|v| v.as_bool()))?;
             Ok("signals applied".into())
-        }
-        "configure" => {
-            let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| active_id(manager).unwrap_or_default());
-            let mut updates = json!({});
-            if let Some(v) = args.get("encoding") { updates["encoding"] = v.clone(); }
-            if let Some(v) = args.get("protocol") { updates["protocol"] = v.clone(); }
-            if let Some(v) = args.get("baudRate") { updates["baudRate"] = v.clone(); }
-            manager.reconfigure(&id, &updates)?;
-            Ok(format!("reconfigured: {updates}"))
         }
         other => Err(format!("Unknown uart_serial action: {other}")),
     }
@@ -466,7 +518,12 @@ fn format_capture(result: &Value) -> String {
     format!("captured {count} frame(s), {bytes}B in {elapsed}ms (reason={reason})\n{lines}")
 }
 
-fn call_view(manager: &Arc<SerialManager>, _monitors: &Arc<MonitorRegistry>, args: &Value) -> Result<String, String> {
+fn call_view(
+    manager: &Arc<SerialManager>,
+    orchestrator: &Arc<OrchestratorManager>,
+    monitors: &Arc<MonitorRegistry>,
+    args: &Value,
+) -> Result<String, String> {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     match action {
         "ports" => {
@@ -474,29 +531,45 @@ fn call_view(manager: &Arc<SerialManager>, _monitors: &Arc<MonitorRegistry>, arg
             if ports.is_empty() { return Ok("No serial ports found.".into()); }
             Ok(ports.iter().map(|p| serde_json::to_string(p).unwrap_or_default()).collect::<Vec<_>>().join("\n"))
         }
-        "panel" => call_serial(manager, _monitors, &json!({"action":"status"})),
+        "panel" => call_serial(manager, orchestrator, monitors, &json!({"action":"status"})),
         "frames" => {
-            let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| active_id(manager).unwrap_or_default());
-            let count = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(50).min(500);
-            let messages = manager.messages(&id, Some(count));
+            let id = resolve_conn_id(manager, args)?;
+            let count = args.get("limit").or_else(|| args.get("count")).and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(50).min(500);
+            let mut messages = manager.messages(&id, Some(count));
+            if let Some(dir) = args.get("direction").and_then(|v| v.as_str()) {
+                if dir != "all" {
+                    let want = if dir == "tx" { crate::model::Direction::Tx } else { crate::model::Direction::Rx };
+                    messages.retain(|m| m.direction == want);
+                }
+            }
             if messages.is_empty() { return Ok("No frames buffered.".into()); }
             Ok(messages.iter().map(frame_line).collect::<Vec<_>>().join("\n"))
         }
         "history" => {
             // The Hub owns the cross-reconnect archive; MCP stdio has its own
-            // SerialManager with no Hub, so report the live buffer instead.
-            let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| active_id(manager).unwrap_or_default());
-            let count = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(50).min(500);
-            let messages = manager.messages(&id, Some(count));
-            if messages.is_empty() { return Ok("No frames buffered.".into()); }
-            Ok(messages.iter().map(frame_line).collect::<Vec<_>>().join("\n"))
+            // SerialManager, so filter its live buffer by direction/text/hex/offset/limit.
+            let id = resolve_conn_id(manager, args)?;
+            let limit = args.get("limit").or_else(|| args.get("count")).and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(50).min(500);
+            let offset = args.get("offset").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(0);
+            let direction = args.get("direction").and_then(|v| v.as_str()).unwrap_or("all");
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let hex = args.get("hex").and_then(|v| v.as_str()).unwrap_or("").replace(' ', "").to_ascii_uppercase();
+            let messages = manager.messages(&id, None);
+            let filtered: Vec<_> = messages
+                .into_iter()
+                .filter(|m| direction == "all" || (direction == "tx" && m.direction == crate::model::Direction::Tx) || (direction == "rx" && m.direction == crate::model::Direction::Rx))
+                .filter(|m| hex.is_empty() || m.raw.to_ascii_uppercase().contains(&hex))
+                .filter(|m| text.is_empty() || m.data.contains(text))
+                .collect();
+            let page: Vec<_> = filtered.into_iter().rev().skip(offset).take(limit).collect();
+            if page.is_empty() { return Ok("No frames matched.".into()); }
+            Ok(page.iter().map(frame_line).collect::<Vec<_>>().join("\n"))
         }
         "visualize" => {
-            let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string())
-                .unwrap_or_else(|| active_id(manager).unwrap_or_default());
+            let id = resolve_conn_id(manager, args).unwrap_or_default();
             let count = args.get("count").or_else(|| args.get("limit"))
                 .and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(200).min(2000);
-            let mut messages = manager.messages(&id, Some(count));
+            let mut messages = if id.is_empty() { Vec::new() } else { manager.messages(&id, Some(count)) };
             if let Some(dir) = args.get("direction").and_then(|v| v.as_str()) {
                 if dir != "all" {
                     let want = if dir == "tx" { crate::model::Direction::Tx } else { crate::model::Direction::Rx };
@@ -506,35 +579,39 @@ fn call_view(manager: &Arc<SerialManager>, _monitors: &Arc<MonitorRegistry>, arg
             let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("Serial timeline");
             let meta = format!("{} frames", messages.len());
             let html = crate::mcp_extra::render_timeline_html(title, &meta, &messages);
-            let out = args.get("outputPath").and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("serial_viz_{}_{}.html", id,
-                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()));
-            let path = crate::mcp_extra::write_report(&out, &html)?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let default_name = format!("serial_viz_{}_{}.html", if id.is_empty() { "idle" } else { &id }, stamp);
+            let path = crate::mcp_extra::write_report(args.get("outputPath").and_then(|v| v.as_str()), &default_name, &html)?;
             Ok(format!("Timeline written ({} frames):\n  {path}\nOpen in a browser.", messages.len()))
         }
         "visualize_smoke" => {
-            // The MCP stdio process has the Orchestrator manager; call it via a
-            // fresh report. `args.result` may carry a prior smoke result; else
-            // run the smoke sequence now.
             let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("Orchestrator smoke report");
             let result = match args.get("result") {
                 Some(r) => r.clone(),
                 None => return Err("visualize_smoke requires result (run smoke first)".into()),
             };
             let html = crate::mcp_extra::render_smoke_html(title, &result);
-            let out = args.get("outputPath").and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("orchestrator_smoke_{}.html",
-                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()));
-            let path = crate::mcp_extra::write_report(&out, &html)?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let default_name = format!("orchestrator_smoke_{stamp}.html");
+            let path = crate::mcp_extra::write_report(args.get("outputPath").and_then(|v| v.as_str()), &default_name, &html)?;
             Ok(format!("Smoke report written:\n  {path}\nOpen in a browser."))
         }
         other => Err(format!("Unknown uart_view action: {other}")),
     }
 }
 
-fn call_orchestrator(orchestrator: &Arc<OrchestratorManager>, args: &Value) -> Result<String, String> {
+fn call_orchestrator(
+    manager: &Arc<SerialManager>,
+    orchestrator: &Arc<OrchestratorManager>,
+    orch_owned_ports: &Mutex<HashSet<String>>,
+    args: &Value,
+) -> Result<String, String> {
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     match action {
         "list" => {
@@ -551,13 +628,33 @@ fn call_orchestrator(orchestrator: &Arc<OrchestratorManager>, args: &Value) -> R
             let profile = args.get("profile").and_then(|v| v.as_str()).ok_or("profile is required")?;
             let path = args.get("path").and_then(|v| v.as_str());
             let baud = args.get("baudRate").and_then(|v| v.as_u64()).map(|v| v as u32);
-            let (id, opened) = orchestrator.connect(profile, path, baud, None)?;
+            // Attach to explicit connectionId or existing open port when no explicit path is requested
+            // (or when the requested path matches an already-open port).
+            let explicit_conn = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let attach_conn = if explicit_conn.is_some() {
+                explicit_conn
+            } else if let Some(req_path) = path {
+                manager
+                    .list_connections()
+                    .into_iter()
+                    .find(|c| c.status == "open" && c.config.path == req_path)
+                    .map(|c| c.id)
+            } else {
+                active_id(manager).ok()
+            };
+            let (id, opened) = orchestrator.connect(profile, path, baud, attach_conn)?;
+            if opened {
+                orch_owned_ports.lock().unwrap().insert(id.clone());
+            }
             Ok(format!("Orchestrator {profile} connected to {id}{}", if opened { " (port opened)" } else { " (attached)" }))
         }
         "disconnect" => {
-            let id = orchestrator.status(None).get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string());
-            orchestrator.disconnect(id, false)?;
-            Ok("Orchestrator session closed".into())
+            let id = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string())
+                .or_else(|| orchestrator.status(None).get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string()));
+            let owned = id.as_deref().map(|cid| orch_owned_ports.lock().unwrap().remove(cid)).unwrap_or(false);
+            let close_port = args.get("closePort").and_then(|v| v.as_bool()).unwrap_or(owned);
+            orchestrator.disconnect(id, close_port)?;
+            Ok(if close_port { "Orchestrator session and port closed".into() } else { "Orchestrator session closed".into() })
         }
         "status" => {
             let s = orchestrator.status(None);
@@ -579,7 +676,11 @@ fn call_orchestrator(orchestrator: &Arc<OrchestratorManager>, args: &Value) -> R
             Ok(lines.join("\n"))
         }
         "sequence" => {
-            let actions = args.get("actions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let actions = args.get("actions")
+                .or_else(|| args.get("steps"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
             if actions.is_empty() { return Err("actions[] is required".into()); }
             let options = args.get("options").cloned().unwrap_or(json!({}));
             let id = orchestrator.status(None).get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string());
@@ -597,7 +698,8 @@ fn call_orchestrator(orchestrator: &Arc<OrchestratorManager>, args: &Value) -> R
             Ok(format!("ok={} stopped={stopped} elapsed={elapsed}ms\n{lines}",
                 result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)))
         }
-        "smoke" => {            let id = orchestrator.status(None).get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string());
+        "smoke" => {
+            let id = orchestrator.status(None).get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string());
             let low = args.get("includeLowPower").and_then(|v| v.as_bool()).unwrap_or(false);
             let result = orchestrator.run_smoke(id, low, &|_event: OrchestratorEvent| {})?;
             let steps = result.get("steps").and_then(|v| v.as_array()).cloned().unwrap_or_default();

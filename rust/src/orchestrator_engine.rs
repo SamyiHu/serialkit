@@ -7,14 +7,16 @@
 //! bytes as `extras`. Action lists from a profile are executed synchronously
 //! on the caller's thread; awaiting frames uses a Condvar with a deadline.
 
-use std::sync::atomic::{AtomicU64, Ordering};use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::model::{OrchestratorJudge, OrchestratorProfile, OrchestratorRunResult};
 use crate::serial::SerialManager;
+
+const MAX_SESSION_FRAMES: usize = 4096;
 
 /// Accept 10, "0x0F", "15" — profiles use hex strings for readability.
 pub fn num(v: Option<&Value>, fallback: u8) -> u8 {
@@ -154,10 +156,11 @@ impl OrchestratorSession {
         {
             let mut pair = self.state.0.lock().unwrap();
             let st = &mut *pair;
-            let len = self.profile.frame.as_ref().map(|f| f.length).unwrap_or(0);
-            if len == 0 { return; }
-            let ci = self.profile.frame.as_ref().unwrap().checksum_index;
-            let alg = self.profile.frame.as_ref().unwrap().checksum.as_str();
+            let Some(frame_desc) = self.profile.frame.as_ref() else { return; };
+            let len = frame_desc.length;
+            let ci = frame_desc.checksum_index;
+            if len == 0 || ci >= len { return; }
+            let alg = frame_desc.checksum.as_str();
             for &b in chunk {
                 st.buf.push(b);
                 while st.buf.len() >= len {
@@ -166,6 +169,10 @@ impl OrchestratorSession {
                         let bytes = head.to_vec();
                         st.buf.drain(..len);
                         st.frames.push(ParsedFrame { bytes, timestamp: now_iso() });
+                        if st.frames.len() > MAX_SESSION_FRAMES {
+                            let excess = st.frames.len() - MAX_SESSION_FRAMES;
+                            st.frames.drain(..excess);
+                        }
                         self.stats.frames_parsed.fetch_add(1, Ordering::Relaxed);
                     } else {
                         st.extras.push(st.buf.remove(0));
@@ -184,6 +191,30 @@ impl OrchestratorSession {
     pub fn snapshot(&self) -> (Vec<ParsedFrame>, Vec<u8>) {
         let st = self.state.0.lock().unwrap();
         (st.frames.clone(), st.extras.clone())
+    }
+
+    pub(crate) fn frame_count(&self) -> usize {
+        self.state.0.lock().unwrap().frames.len()
+    }
+
+    /// Block on the session Condvar until new frames/extras arrive or `deadline` passes.
+    pub(crate) fn wait_for_rx_change(&self, prev_frames: usize, prev_extras: usize, deadline: Instant) {
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        while st.frames.len() == prev_frames && st.extras.len() == prev_extras {
+            let now = Instant::now();
+            if now >= deadline { break; }
+            let (next, _) = cv.wait_timeout(st, deadline - now).unwrap();
+            st = next;
+        }
+    }
+
+    /// Snapshot the connection's current DTR/RTS config before a sequence mutates them.
+    pub(crate) fn current_signals(&self) -> (Option<bool>, Option<bool>) {
+        self.manager
+            .info(&self.connection_id)
+            .map(|i| (Some(i.config.dtr), Some(i.config.rts)))
+            .unwrap_or((None, None))
     }
 
     /// Feed raw bytes into the frame state machine. The serial reader calls
@@ -223,17 +254,28 @@ impl OrchestratorSession {
         }
     }
 
-    pub(crate) fn build_frame(&self, cmd: u8, p1: u8, p2: u8) -> Vec<u8> {        let f = self.profile.frame.as_ref().expect("profile has no frame descriptor");
+    pub(crate) fn build_frame(&self, cmd: u8, p1: u8, p2: u8) -> Result<Vec<u8>, String> {
+        let f = self
+            .profile
+            .frame
+            .as_ref()
+            .ok_or_else(|| format!("profile '{}' has no frame descriptor", self.profile.name))?;
+        if f.length == 0 || f.checksum_index >= f.length {
+            return Err(format!(
+                "profile '{}' has invalid frame descriptor (length={}, checksumIndex={})",
+                self.profile.name, f.length, f.checksum_index
+            ));
+        }
         let mut bytes = vec![cmd, p1, p2, 0u8];
         // Profiles use length 4 with checksumIndex 3. Pad/truncate to length.
         bytes.resize(f.length, 0u8);
         let ck = checksum_of(&bytes, f.checksum_index, &f.checksum);
-        if f.checksum_index < bytes.len() { bytes[f.checksum_index] = ck; }
-        bytes
+        bytes[f.checksum_index] = ck;
+        Ok(bytes)
     }
 
     pub(crate) fn send_frame(&self, cmd: u8, p1: u8, p2: u8) -> Result<String, String> {
-        let bytes = self.build_frame(cmd, p1, p2);
+        let bytes = self.build_frame(cmd, p1, p2)?;
         let hex = bytes.iter().map(|b| format!("{:02X}", b)).collect::<String>();
         self.manager.write(&self.connection_id, &hex, Some("hex"))?;
         self.stats.frames_sent.fetch_add(1, Ordering::Relaxed);
@@ -241,8 +283,7 @@ impl OrchestratorSession {
     }
 
     pub(crate) fn send_raw(&self, hex: &str) -> Result<String, String> {
-        let clean: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
-        let bytes = parse_hex_bytes(&clean);
+        let bytes = crate::encoding::parse_hex_strict(hex)?;
         let out = bytes.iter().map(|b| format!("{:02X}", b)).collect::<String>();
         self.manager.write(&self.connection_id, &out, Some("hex"))?;
         self.stats.raw_bytes_sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -254,17 +295,31 @@ impl OrchestratorSession {
         self.manager.set_signals(&self.connection_id, brk, dtr, rts)
     }
 
-    /// Execute a command's action list. Returns sent hex, frames, extras,
-    /// first command byte, and a timed-out flag.
+    /// Execute a command's action list (resets session buffers first).
     pub fn run_actions(
         &self,
         actions: &[Value],
         overrides: Option<(u8, u8, u8)>,
     ) -> Result<ActionOutcome, String> {
         self.reset();
-        let mut sent: Vec<String> = Vec::new();
         let mut first_cmd: Option<u8> = None;
         let mut last_frame: Option<(u8, u8, u8)> = None;
+        let (sent, timed_out) = self.run_actions_inner(actions, overrides, &mut last_frame, &mut first_cmd)?;
+        let (frames, extras) = self.snapshot();
+        Ok(ActionOutcome { sent, frames, extras, first_cmd, timed_out })
+    }
+
+    /// Execute actions WITHOUT resetting existing session frames/extras.
+    /// Used by `repeat` and by `orchestrator_sequence` so accumulated frames
+    /// and `last_frame` survive across steps.
+    pub(crate) fn run_actions_inner(
+        &self,
+        actions: &[Value],
+        overrides: Option<(u8, u8, u8)>,
+        last_frame: &mut Option<(u8, u8, u8)>,
+        first_cmd: &mut Option<u8>,
+    ) -> Result<(Vec<String>, bool), String> {
+        let mut sent: Vec<String> = Vec::new();
         let mut timed_out = false;
 
         for act in actions {
@@ -279,8 +334,8 @@ impl OrchestratorSession {
                             cmd = o_cmd; p1 = o_p1; p2 = o_p2;
                         }
                     }
-                    if first_cmd.is_none() { first_cmd = Some(cmd); }
-                    last_frame = Some((cmd, p1, p2));
+                    if first_cmd.is_none() { *first_cmd = Some(cmd); }
+                    *last_frame = Some((cmd, p1, p2));
                     sent.push(self.send_frame(cmd, p1, p2)?);
                 }
                 "expect-echo" => {
@@ -288,27 +343,29 @@ impl OrchestratorSession {
                     let timeout = act.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(1000);
                     let resend = act.get("resendMs").and_then(|v| v.as_u64()).unwrap_or(800);
                     let deadline = Instant::now() + Duration::from_millis(timeout);
-                    let want = self.build_frame(c, p1, p2);
+                    let want = self.build_frame(c, p1, p2)?;
                     let mut resent = false;
                     loop {
-                        let baseline = self.state.0.lock().unwrap().frames.len();
-                        let now = Instant::now();
-                        let wait_until = if now < deadline {
-                            std::cmp::min(now + Duration::from_millis(resend.max(50)), deadline)
-                        } else { deadline };
-                        self.wait_for_frames(baseline, 1, wait_until);
-                        let mut st = self.state.0.lock().unwrap();
-                        if let Some(f) = st.frames.last() {
-                            if f.bytes == want { break; }
-                            // stale frame -> move to extras
-                            let f = st.frames.pop().unwrap();
-                            st.extras.extend_from_slice(&f.bytes);
-                            if st.extras.len() > 256 {
-                                let e = st.extras.len() - 256;
-                                st.extras.drain(..e);
+                        // Check if the echo already arrived right after send-frame.
+                        {
+                            let mut st = self.state.0.lock().unwrap();
+                            if let Some(f) = st.frames.last() {
+                                if f.bytes == want { break; }
+                                // stale frame -> move to extras
+                                let f = st.frames.pop().unwrap();
+                                st.extras.extend_from_slice(&f.bytes);
+                                if st.extras.len() > 256 {
+                                    let e = st.extras.len() - 256;
+                                    st.extras.drain(..e);
+                                }
                             }
                         }
-                        drop(st);
+                        if Instant::now() >= deadline { timed_out = true; break; }
+                        let baseline = self.state.0.lock().unwrap().frames.len();
+                        let now = Instant::now();
+                        let wait_until = std::cmp::min(now + Duration::from_millis(resend.max(50)), deadline);
+                        let got = self.wait_for_frames(baseline, 1, wait_until);
+                        if got > 0 { continue; }
                         if Instant::now() >= deadline { timed_out = true; break; }
                         if !resent {
                             resent = true;
@@ -323,14 +380,16 @@ impl OrchestratorSession {
                 "get-result" => {
                     let (c, p1, p2) = last_frame.ok_or("get-result before any send-frame")?;
                     let timeout = act.get("timeoutMs").and_then(|v| v.as_u64()).unwrap_or(1000);
-                    let retry = act.get("retryMs").and_then(|v| v.as_u64()).unwrap_or(400);
+                    let retry = act.get("retryMs").and_then(|v| v.as_u64()).unwrap_or(400).max(20);
                     let deadline = Instant::now() + Duration::from_millis(timeout);
                     loop {
-                        sent.push(self.send_frame(c, p1, p2)?);
+                        // Capture baseline BEFORE writing so fast replies are never missed.
                         let baseline = self.state.0.lock().unwrap().frames.len();
-                        let got = self.wait_for_frames(baseline, 1, Instant::now() + Duration::from_millis(retry));
+                        sent.push(self.send_frame(c, p1, p2)?);
+                        let wait_until = (Instant::now() + Duration::from_millis(retry)).min(deadline);
+                        let got = self.wait_for_frames(baseline, 1, wait_until);
                         if got >= 1 { break; }
-                        if Instant::now() + Duration::from_millis(retry) >= deadline {
+                        if Instant::now() >= deadline {
                             timed_out = true;
                             break;
                         }
@@ -374,11 +433,6 @@ impl OrchestratorSession {
                     self.manager.set_signals(&self.connection_id, brk, dtr, rts)?;
                     if let Some(hold) = act.get("holdMs").and_then(|v| v.as_u64()) {
                         std::thread::sleep(Duration::from_millis(hold));
-                        let mut restore = Map::new();
-                        if dtr.is_some() { restore.insert("dtr".into(), json!(!dtr.unwrap())); }
-                        if rts.is_some() { restore.insert("rts".into(), json!(!rts.unwrap())); }
-                        if brk.is_some() { restore.insert("break".into(), json!(false)); }
-                        let _ = restore;
                         self.manager.set_signals(&self.connection_id, brk.map(|_| false), dtr.map(|v| !v), rts.map(|v| !v))?;
                     }
                 }
@@ -386,14 +440,13 @@ impl OrchestratorSession {
                     let times = act.get("times").and_then(|v| v.as_u64()).unwrap_or(1).max(1);
                     let steps = act.get("steps").and_then(|v| v.as_array()).cloned().unwrap_or_default();
                     for _ in 0..times {
-                        let sub = self.run_actions(&steps, None)?;
-                        sent.extend(sub.sent);
-                        if sub.timed_out { timed_out = true; break; }
+                        let (sub_sent, sub_to) = self.run_actions_inner(&steps, None, last_frame, first_cmd)?;
+                        sent.extend(sub_sent);
+                        if sub_to { timed_out = true; break; }
                     }
                 }
                 // Poll: repeat the probe on an interval until a match (or the
-                // budget runs out). Frame-hex matching, frame counting and the
-                // optional two-phase handshake mirror the sequence engine.
+                // budget runs out). Uses Condvar instead of busy-polling.
                 "poll" => {
                     let send = act.get("send").cloned().unwrap_or(json!({}));
                     let interval = act.get("intervalMs").and_then(|v| v.as_u64()).unwrap_or(100).max(1);
@@ -411,8 +464,8 @@ impl OrchestratorSession {
                             let c = num(frame.get("cmd"), 0);
                             let p1 = num(frame.get("p1"), 0);
                             let p2 = num(frame.get("p2"), 0);
-                            last_frame = Some((c, p1, p2));
-                            if first_cmd.is_none() { first_cmd = Some(c); }
+                            *last_frame = Some((c, p1, p2));
+                            if first_cmd.is_none() { *first_cmd = Some(c); }
                             self.send_frame(c, p1, p2)?
                         } else if let Some(hex) = send.get("hex").and_then(|v| v.as_str()) {
                             self.send_raw(hex)?
@@ -421,27 +474,27 @@ impl OrchestratorSession {
                         };
                         sent.push(sent_hex);
                         if two_phase {
-                            if let Some((c, p1, p2)) = last_frame {
+                            if let Some((c, p1, p2)) = *last_frame {
                                 sent.push(self.send_frame(c, p1, p2)?);
                             }
                         }
-                        let interval_end = Instant::now() + Duration::from_millis(interval);
+                        let interval_end = (Instant::now() + Duration::from_millis(interval)).min(deadline);
+                        let (lock, cv) = &*self.state;
+                        let mut st = lock.lock().unwrap();
                         loop {
-                            {
-                                let st = self.state.0.lock().unwrap();
-                                let recent: Vec<&ParsedFrame> = st.frames.iter().skip(baseline).collect();
-                                hit = match (&match_hex, want_frames) {
-                                    (_, Some(n)) => recent.len() as u64 >= n,
-                                    (Some(needle), _) => recent.iter().any(|f| {
-                                        f.bytes.iter().map(|b| format!("{b:02X}")).collect::<String>().contains(needle.as_str())
-                                    }),
-                                    _ => false,
-                                };
-                            }
+                            let recent = if st.frames.len() > baseline { &st.frames[baseline..] } else { &[] };
+                            hit = match (&match_hex, want_frames) {
+                                (_, Some(n)) => recent.len() as u64 >= n,
+                                (Some(needle), _) => recent.iter().any(|f| {
+                                    f.bytes.iter().map(|b| format!("{b:02X}")).collect::<String>().contains(needle.as_str())
+                                }),
+                                _ => false,
+                            };
                             if hit { break; }
                             let now = Instant::now();
-                            if now >= interval_end || now >= deadline { break; }
-                            thread::sleep(Duration::from_millis(2));
+                            if now >= interval_end { break; }
+                            let (next, _) = cv.wait_timeout(st, interval_end - now).unwrap();
+                            st = next;
                         }
                         if hit { break; }
                     }
@@ -452,8 +505,7 @@ impl OrchestratorSession {
             }
         }
 
-        let (frames, extras) = self.snapshot();
-        Ok(ActionOutcome { sent, frames, extras, first_cmd, timed_out })
+        Ok((sent, timed_out))
     }
 
     /// Judge the outcome against a profile command definition (manager.ts judge).

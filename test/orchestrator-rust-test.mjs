@@ -143,7 +143,7 @@ try {
   await check('serves index.html and static uart-ui.js', async () => {
     const htmlRes = await fetch(`${base}/`)
     const html = await htmlRes.text()
-    assert(htmlRes.status === 200 && html.includes('UART Hub'), `unexpected index.html: ${htmlRes.status}`)
+    assert(htmlRes.status === 200 && (html.includes('SerialKit') || html.includes('UART Hub')), `unexpected index.html: ${htmlRes.status}`)
     const jsRes = await fetch(`${base}/static/uart-ui.js`)
     const js = await jsRes.text()
     assert(jsRes.status === 200 && js.includes('createUartUi'), `unexpected uart-ui.js: ${jsRes.status}`)
@@ -205,6 +205,33 @@ try {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  await check('security: blocks cross-origin CSRF, non-JSON POST, DNS rebinding, and path escape writes', async () => {
+    const badOrigin = await fetch(`${base}/api/health`, { headers: { Origin: 'https://evil.example' } })
+    assert(badOrigin.status === 403, `expected 403 for external Origin, got ${badOrigin.status}`)
+
+    const crossSite = await fetch(`${base}/api/health`, { headers: { 'Sec-Fetch-Site': 'cross-site' } })
+    assert(crossSite.status === 403, `expected 403 for Sec-Fetch-Site: cross-site, got ${crossSite.status}`)
+
+    const plainPost = await fetch(`${base}/api/write`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: '{"data":"AT"}',
+    })
+    assert(plainPost.status === 415, `expected 415 for text/plain POST, got ${plainPost.status}`)
+
+    const badTraversal = await req(base, 'POST', '/api/visualize', {
+      kind: 'timeline',
+      outputPath: '../../escape.html',
+    })
+    assert(badTraversal.status === 400, `expected 400 for '..' outputPath, got ${badTraversal.status}`)
+
+    const badExt = await req(base, 'POST', '/api/visualize', {
+      kind: 'timeline',
+      outputPath: 'pwned.sh',
+    })
+    assert(badExt.status === 400, `expected 400 for non-html outputPath, got ${badExt.status}`)
   })
 } finally {
   child.kill('SIGKILL')

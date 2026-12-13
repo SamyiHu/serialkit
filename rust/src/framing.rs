@@ -36,16 +36,27 @@ impl Framing {
     }
 }
 
+/// Upper bound on buffered incomplete frame bytes to prevent unbounded memory
+/// growth when a device streams continuous noise without delimiters.
+const MAX_FRAME_BUF: usize = 256 * 1024;
+
 pub struct Framer {
     framing: Framing,
     buf: Vec<u8>,
+    in_hex_frame: bool,
     slip_frame: Vec<u8>,
     slip_escape: bool,
 }
 
 impl Framer {
     pub fn new(framing: Framing) -> Self {
-        Self { framing, buf: Vec::new(), slip_frame: Vec::new(), slip_escape: false }
+        Self {
+            framing,
+            buf: Vec::new(),
+            in_hex_frame: false,
+            slip_frame: Vec::new(),
+            slip_escape: false,
+        }
     }
 
     /// Feed bytes; returns every complete frame produced by this chunk.
@@ -70,6 +81,10 @@ impl Framer {
             // has been quiet long enough.
             Framing::ModbusRtu => {
                 self.buf.extend_from_slice(bytes);
+                if self.buf.len() > MAX_FRAME_BUF {
+                    let excess = self.buf.len() - MAX_FRAME_BUF;
+                    self.buf.drain(..excess);
+                }
                 if idle_gap && !self.buf.is_empty() {
                     let frame = std::mem::take(&mut self.buf);
                     return vec![frame];
@@ -81,7 +96,13 @@ impl Framer {
 
     /// Flush a partial frame at end of stream.
     pub fn flush(&mut self) -> Vec<Vec<u8>> {
-        let rest = std::mem::take(&mut self.buf);
+        self.in_hex_frame = false;
+        self.slip_escape = false;
+        let rest = if !self.slip_frame.is_empty() {
+            std::mem::take(&mut self.slip_frame)
+        } else {
+            std::mem::take(&mut self.buf)
+        };
         if rest.is_empty() {
             Vec::new()
         } else {
@@ -111,12 +132,15 @@ impl Framer {
             i += 1;
         }
         self.buf.drain(..start.min(self.buf.len()));
+        if self.buf.len() > MAX_FRAME_BUF {
+            out.push(std::mem::take(&mut self.buf));
+        }
         out
     }
 
     fn push_delimiter(&mut self, bytes: &[u8], delim: Vec<u8>) -> Vec<Vec<u8>> {
         if delim.is_empty() {
-            return vec![bytes.to_vec()];
+            return if bytes.is_empty() { Vec::new() } else { vec![bytes.to_vec()] };
         }
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
@@ -126,6 +150,10 @@ impl Framer {
             }
             self.buf.drain(..pos + delim.len());
         }
+        if self.buf.len() > MAX_FRAME_BUF {
+            let excess = self.buf.len() - MAX_FRAME_BUF;
+            self.buf.drain(..excess);
+        }
         out
     }
 
@@ -133,19 +161,22 @@ impl Framer {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         loop {
-            if let Some(marker) = &start {
-                match find_subslice(&self.buf, marker) {
-                    Some(pos) => {
-                        self.buf.drain(..pos + marker.len());
-                    }
-                    None => {
-                        // Keep only a possible partial marker tail.
-                        let keep = marker.len().saturating_sub(1);
-                        if self.buf.len() > keep {
-                            let drain = self.buf.len() - keep;
-                            self.buf.drain(..drain);
+            if let Some(marker) = start.as_ref().filter(|m| !m.is_empty()) {
+                if !self.in_hex_frame {
+                    match find_subslice(&self.buf, marker) {
+                        Some(pos) => {
+                            self.buf.drain(..pos + marker.len());
+                            self.in_hex_frame = true;
                         }
-                        break;
+                        None => {
+                            // Keep only a possible partial marker tail.
+                            let keep = marker.len().saturating_sub(1);
+                            if self.buf.len() > keep {
+                                let drain = self.buf.len() - keep;
+                                self.buf.drain(..drain);
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -153,11 +184,18 @@ impl Framer {
                 Some(pos) => {
                     let frame = self.buf[..pos].to_vec();
                     self.buf.drain(..pos + end.len());
+                    self.in_hex_frame = false;
                     if !frame.is_empty() {
                         out.push(frame);
                     }
                 }
-                None => break,
+                None => {
+                    if self.buf.len() > MAX_FRAME_BUF {
+                        let excess = self.buf.len() - MAX_FRAME_BUF;
+                        self.buf.drain(..excess);
+                    }
+                    break;
+                }
             }
         }
         out
@@ -187,9 +225,13 @@ impl Framer {
                         self.slip_frame.push(b);
                     }
                 }
-                continue;
+            } else {
+                self.slip_frame.push(b);
             }
-            self.slip_frame.push(b);
+            if self.slip_frame.len() > MAX_FRAME_BUF {
+                let excess = self.slip_frame.len() - MAX_FRAME_BUF;
+                self.slip_frame.drain(..excess);
+            }
         }
         out
     }
@@ -292,5 +334,18 @@ mod tests {
         let mut frames = h.push(&[0xFF, 0xFF, 0xAA, 0x55, 1, 2, 3, 4, 0x0D, 0x0A], false);
         frames.extend(h.push(&[0xAA, 0x55, 0xAA, 0xBB, 0x0D, 0x0A], false));
         assert_eq!(frames, vec![vec![1, 2, 3, 4], vec![0xAA, 0xBB]]);
+    }
+
+    #[test]
+    fn hex_frame_split_across_reads_survives() {
+        let mut h = Framer::new(Framing::HexFrame {
+            start: Some(vec![0xAA, 0x55]),
+            end: vec![0x0D, 0x0A],
+        });
+        assert!(h.push(&[0x99, 0xAA], false).is_empty());
+        assert!(h.push(&[0x55, 0x01, 0x02], false).is_empty());
+        assert!(h.push(&[0x03, 0x0D], false).is_empty());
+        let out = h.push(&[0x0A, 0xAA, 0x55, 0x04, 0x0D, 0x0A], false);
+        assert_eq!(out, vec![vec![0x01, 0x02, 0x03], vec![0x04]]);
     }
 }

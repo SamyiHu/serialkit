@@ -2,22 +2,20 @@
  * UART panel — Host half.
  *
  * Owns the whole stack for DSH:
- *   1. starts the local Hub (`dist/hub.js`) as a child process on activation and
+ *   1. starts the local Hub (`uartd hub`) as a child process on activation and
  *      stops it when the plugin unloads;
  *   2. proxies the browser panel to that Hub under `/uart`, SSE included;
- *   3. registers the DSH-only agent tools (`uart_serial` / `uart_orchestrator` /
- *      `uart_view`) — three grouped tools instead of the MCP server's 28;
- *   4. exposes `/uart/agent` so the settings page can switch those tools on/off.
+ *   3. exposes `/uart/agent` so the settings page can switch the agent tools on/off.
  *
- * External users are unaffected: they run `mcp-uart` (the native uartd daemon)
- * against any MCP client and get the full 28-tool surface. This plugin never
+ * External users are unaffected: they run `serialkit` (the native uartd daemon)
+ * against any MCP client and get the same three grouped tools. This plugin never
  * mounts the MCP client row, so DSH sessions see no `mcp__uart__*` tools at all.
  *
  * `config.externalHub: true` opts out of owning the Hub and instead discovers a
  * Hub started elsewhere (`~/.mcp-uart/hub.json`, then ports 8787..8817) — handy
  * when debugging the panel against an MCP server's Hub.
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -33,6 +31,9 @@ const AGENT_PREF_FILE = join(homedir(), '.mcp-uart', 'agent.json')
 const PROBE_FIRST_PORT = 8787
 const PROBE_SPAN = 30
 const PROBE_TIMEOUT_MS = 700
+const MAX_AGENT_BODY_BYTES = 16 * 1024
+
+const STRIPPED_PROXY_HEADERS = new Set(['cookie', 'authorization', 'proxy-authorization'])
 
 /** Resolved Hub address for the external-Hub mode; refreshed lazily. */
 const discoveryCache = { url: null, at: 0 }
@@ -147,15 +148,46 @@ function refuseUnadmitted(ctx, request, response) {
   return true
 }
 
-/** Stream one request to the Hub; headers, status code and SSE chunks pass through unchanged. */
-function proxy(hubUrl, request, response) {
-  const incoming = new URL(request.url ?? '/', 'http://localhost')
-  const rest = incoming.pathname.startsWith(ROUTE_PREFIX)
+/**
+ * Resolve a `/uart/*` request URL against `hubUrl` while strictly blocking
+ * SSRF (e.g. `/uart//evil-host/` or backslash authority injection).
+ */
+function resolveProxyTarget(hubUrl, requestUrl) {
+  const rawUrl = String(requestUrl ?? '/')
+  if (rawUrl.includes('\\')) return null
+  const hubOrigin = new URL(hubUrl)
+  const incoming = new URL(rawUrl, 'http://localhost')
+  const rawRest = incoming.pathname.startsWith(ROUTE_PREFIX)
     ? incoming.pathname.slice(ROUTE_PREFIX.length)
     : incoming.pathname
-  const target = new URL(`${rest.startsWith('/') ? rest : `/${rest}`}${incoming.search}`, hubUrl)
+  const cleanPath = `/${rawRest.replace(/^\/+/, '')}`
+  const target = new URL(`${cleanPath}${incoming.search}`, hubOrigin)
+  if (target.origin !== hubOrigin.origin) return null
+  return target
+}
 
-  const headers = { ...request.headers, host: target.host }
+/** Stream one request to the Hub; headers, status code and SSE chunks pass through unchanged. */
+function proxy(hubUrl, request, response) {
+  let target = null
+  try {
+    target = resolveProxyTarget(hubUrl, request.url)
+  } catch {
+    target = null
+  }
+  if (target === null) {
+    json(response, 400, { ok: false, error: 'Invalid proxy request path' })
+    return
+  }
+
+  const headers = {}
+  for (const [key, value] of Object.entries(request.headers ?? {})) {
+    if (STRIPPED_PROXY_HEADERS.has(key.toLowerCase())) continue
+    headers[key] = value
+  }
+  headers.host = target.host
+  const hubToken = process.env.UART_HUB_TOKEN?.trim()
+  if (hubToken) headers.authorization = `Bearer ${hubToken}`
+
   const upstream = http.request(target, { method: request.method, headers }, (answer) => {
     const out = { ...answer.headers }
     delete out['content-length']
@@ -178,6 +210,13 @@ function proxy(hubUrl, request, response) {
   request.pipe(upstream)
 }
 
+async function writeFileAtomic(filePath, content) {
+  await mkdir(dirname(filePath), { recursive: true })
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
+  await writeFile(tmp, content, 'utf8')
+  await rename(tmp, filePath)
+}
+
 /** Agent-tool preference: default ON, persisted next to the Hub discovery file. */
 async function readAgentPref() {
   try {
@@ -189,25 +228,36 @@ async function readAgentPref() {
 }
 
 async function writeAgentPref(enabled) {
-  await mkdir(dirname(AGENT_PREF_FILE), { recursive: true })
-  await writeFile(AGENT_PREF_FILE, `${JSON.stringify({ enabled }, null, 2)}\n`, 'utf8')
+  await writeFileAtomic(AGENT_PREF_FILE, `${JSON.stringify({ enabled }, null, 2)}\n`)
 }
 
 /** Publish the Hub address for the tools row (and any external consumer). */
-async function publishHubFile(url) {
-  await mkdir(dirname(DEFAULT_HUB_FILE), { recursive: true })
-  await writeFile(
-    DEFAULT_HUB_FILE,
-    `${JSON.stringify({ url, port: Number(new URL(url).port || 0), pid: process.pid, startedAt: new Date().toISOString(), hub: 'dsh-plugin' }, null, 2)}\n`,
-    'utf8',
+async function publishHubFile(filePath, url, pid) {
+  await writeFileAtomic(
+    filePath,
+    `${JSON.stringify({ url, port: Number(new URL(url).port || 0), pid: pid || process.pid, startedAt: new Date().toISOString(), hub: 'dsh-plugin' }, null, 2)}\n`,
   )
 }
 
+async function unpublishHubFile(filePath, expectedPid) {
+  try {
+    const current = await readAdvertisement(filePath)
+    if (current && expectedPid && current.pid === expectedPid) {
+      await unlink(filePath)
+    }
+  } catch {
+    /* already removed or replaced */
+  }
+}
+
 export function apply(ctx, config) {
+  const targetHubFile = hubFile(config)
   const state = {
     url: null,
+    pid: null,
     error: null,
     dispose: null,
+    disposed: false,
     enabled: true,
   }
 
@@ -216,28 +266,39 @@ export function apply(ctx, config) {
     try {
       if (config?.externalHub === true) {
         const url = await resolveExternalHub(config, { fresh: true })
-        if (url === null) throw new Error(`No external UART Hub found (looked in ${hubFile(config)} and ports ${PROBE_FIRST_PORT}..${PROBE_FIRST_PORT + PROBE_SPAN})`)
+        if (url === null) throw new Error(`No external UART Hub found (looked in ${targetHubFile} and ports ${PROBE_FIRST_PORT}..${PROBE_FIRST_PORT + PROBE_SPAN})`)
+        if (state.disposed) return
         state.url = url
       } else {
         const started = await startHub({
-          nodePath: config?.nodePath,
           port: Number(config?.port ?? 8787),
           portSpan: Number(config?.portSpan ?? 30),
         })
+        if (state.disposed) {
+          await started.dispose().catch(() => {})
+          return
+        }
         state.url = started.url
+        state.pid = started.pid
         state.dispose = started.dispose
       }
       // Publish the address so the tools row (a separate plugin) can reach the
       // same Hub without guessing a shifted port.
-      await publishHubFile(state.url).catch(() => {})
+      await publishHubFile(targetHubFile, state.url, state.pid).catch(() => {})
     } catch (error) {
       state.error = error?.message ?? String(error)
     }
   })()
 
   ctx.effect(() => () => {
+    state.disposed = true
     const stop = state.dispose
+    const ownedPid = state.pid
     state.dispose = null
+    state.pid = null
+    if (ownedPid) {
+      unpublishHubFile(targetHubFile, ownedPid).catch(() => {})
+    }
     if (typeof stop === 'function') Promise.resolve().then(stop).catch(() => {})
   }, 'dsh-uart: hub')
 
@@ -264,7 +325,13 @@ export function apply(ctx, config) {
     const handler = async (request, response) => {
       if (refuseUnadmitted(ctx, request, response)) return
       await ready
-      const pathname = new URL(request.url ?? '/', 'http://localhost').pathname
+      let pathname
+      try {
+        pathname = new URL(request.url ?? '/', 'http://localhost').pathname
+      } catch {
+        json(response, 400, { ok: false, error: 'Malformed request URL' })
+        return
+      }
 
       // Panel chrome needs two addresses the page itself cannot derive: the Hub
       // origin to open in a real browser, and this host's own origin (the page
@@ -292,7 +359,15 @@ export function apply(ctx, config) {
           let body = {}
           try {
             const chunks = []
-            for await (const chunk of request) chunks.push(chunk)
+            let total = 0
+            for await (const chunk of request) {
+              total += chunk.length
+              if (total > MAX_AGENT_BODY_BYTES) {
+                json(response, 413, { ok: false, error: 'Request body too large' })
+                return
+              }
+              chunks.push(chunk)
+            }
             if (chunks.length > 0) body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
           } catch {
             json(response, 400, { ok: false, error: 'Invalid JSON body' })
@@ -335,7 +410,7 @@ export function apply(ctx, config) {
         json(response, 503, {
           ok: false,
           error: state.error ?? 'UART hub is not running',
-          hint: 'Ensure the native uartd binary is present (run "npm run build:rust"), or set config.externalHub to attach to an existing Hub.',
+          hint: `Ensure the matching platform binary package (serialkit-uartd-${process.platform}-${process.arch}) is installed, or set config.externalHub to attach to an existing Hub.`,
         })
         return
       }
@@ -351,7 +426,7 @@ export function apply(ctx, config) {
 
 /** Offline verification hooks. */
 export const internals = {
-  proxyPath: (u) => u,
+  resolveProxyTarget,
   hubFile,
   resolveExternalHub,
   ROUTE_PREFIX,

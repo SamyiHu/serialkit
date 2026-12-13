@@ -21,6 +21,14 @@ pub enum OrchestratorEvent {
     SmokeDone { profile: String, pass: usize, fail: usize, report: usize, elapsed_ms: u64 },
 }
 
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Manager for one Hub: profiles + attached sessions.
 pub struct OrchestratorManager {
     serial: Arc<SerialManager>,
@@ -67,23 +75,38 @@ impl OrchestratorManager {
 
     pub fn busy(&self) -> bool { self.busy.load(Ordering::Relaxed) }
 
+    fn acquire_busy(&self) -> Result<BusyGuard<'_>, String> {
+        if self.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err("An orchestrator run is already in progress".into());
+        }
+        Ok(BusyGuard(&self.busy))
+    }
+
     fn find_profile(&self, name: &str) -> Result<OrchestratorProfile, String> {
         self.profiles.iter().find(|p| p.name == name).cloned()
             .ok_or_else(|| format!("Unknown Orchestrator profile '{name}'. Available: {}",
                 self.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")))
     }
 
+    #[allow(dead_code)]
     pub fn has_session(&self, connection_id: &str) -> bool {
         self.sessions.lock().unwrap().contains_key(connection_id)
+    }
+
+    /// Detach any orchestrator session attached to `connection_id` without closing the port.
+    pub fn detach_connection(&self, connection_id: &str) {
+        if let Some(session) = self.sessions.lock().unwrap().remove(connection_id) {
+            session.detach();
+        }
     }
 
     /// Status shape matches Node `status()` in orchestrator-backend.ts.
     pub fn status(&self, connection_id: Option<String>) -> Value {
         let sessions = self.sessions.lock().unwrap();
-        let s = connection_id
-            .as_ref()
-            .and_then(|id| sessions.get(id))
-            .or_else(|| sessions.values().next());
+        let s = match connection_id.as_ref() {
+            Some(id) => sessions.get(id),
+            None => sessions.values().find(|sess| self.serial.is_open(sess.connection_id())),
+        };
         match s {
             None => json!({
                 "connected": false,
@@ -99,9 +122,10 @@ impl OrchestratorManager {
                 let p = session.profile();
                 let cid = session.connection_id();
                 let (frames_parsed, noise_bytes, frames_sent, raw_bytes_sent) = session.stats();
-                let conn_info = self.serial.list_connections().into_iter().find(|c| c.id == cid);
+                let conn_info = self.serial.info(cid);
+                let alive = conn_info.as_ref().map(|c| c.status == "open").unwrap_or(false);
                 json!({
-                    "connected": true,
+                    "connected": alive,
                     "profile": p.name,
                     "chip": p.chip,
                     "connectionId": cid,
@@ -119,8 +143,8 @@ impl OrchestratorManager {
         }
     }
 
-    /// Attach a Orchestrator session to an existing connection (or open a new port when
-    /// no connection id is supplied). Mirrors HubOrchestrator::connect.
+    /// Attach an Orchestrator session to an existing connection (or open a new port when
+    /// no connection id is supplied). Replaces an existing session when switching profiles.
     pub fn connect(
         &self,
         profile: &str,
@@ -129,11 +153,22 @@ impl OrchestratorManager {
         connection_id: Option<String>,
     ) -> Result<(String, bool), String> {
         let profile_def = self.find_profile(profile)?;
-        // If the caller passed an active connection, attach to it directly.
+        // If the caller passed an active connection, validate it is open and attach (or switch profile).
         if let Some(id) = connection_id {
-            if !self.has_session(&id) {
+            if !self.serial.is_open(&id) {
+                return Err(format!("connection {id} is not open"));
+            }
+            let mut sessions = self.sessions.lock().unwrap();
+            let same_profile = sessions
+                .get(&id)
+                .map(|s| s.profile().name == profile_def.name)
+                .unwrap_or(false);
+            if !same_profile {
+                if let Some(prev) = sessions.remove(&id) {
+                    prev.detach();
+                }
                 let session = OrchestratorSession::attach(Arc::new(profile_def), id.clone(), self.serial.clone());
-                self.sessions.lock().unwrap().insert(id.clone(), session);
+                sessions.insert(id.clone(), session);
             }
             return Ok((id, false));
         }
@@ -165,7 +200,7 @@ impl OrchestratorManager {
     }
 
     pub fn run_command(&self, connection_id: Option<String>, name: &str) -> Result<OrchestratorRunResult, String> {
-        if self.busy() { return Err("A smoke run is already in progress".into()); }
+        let _guard = self.acquire_busy()?;
         let session = self.require_session(connection_id)?;
         let def = session.profile().commands.iter().find(|c| c.name == name)
             .cloned()
@@ -185,44 +220,38 @@ impl OrchestratorManager {
         on_event: &dyn Fn(OrchestratorEvent),
     ) -> Result<Value, String> {
         let session = self.require_session(connection_id)?;
-        if self.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return Err("A smoke run is already in progress".into());
-        }
+        let _guard = self.acquire_busy()?;
         let started = Instant::now();
-        let result = (|| -> Result<Value, String> {
-            let p = session.profile();
-            let mut names = p.smoke.clone();
-            if include_low_power { names.extend(p.low_power.clone()); }
-            let planned: Vec<&String> = names.iter().filter(|n| p.commands.iter().any(|c| &c.name == *n)).collect();
-            on_event(OrchestratorEvent::SmokeStart { profile: p.name.clone(), total: planned.len() });
+        let p = session.profile();
+        let mut names = p.smoke.clone();
+        if include_low_power { names.extend(p.low_power.clone()); }
+        let planned: Vec<&String> = names.iter().filter(|n| p.commands.iter().any(|c| &c.name == *n)).collect();
+        on_event(OrchestratorEvent::SmokeStart { profile: p.name.clone(), total: planned.len() });
 
-            let mut steps: Vec<OrchestratorRunResult> = Vec::new();
-            for (i, name) in planned.iter().enumerate() {
-                let def = p.commands.iter().find(|c| &c.name == *name).unwrap();
-                let t0 = Instant::now();
-                let out = session.run_actions(&def.actions, None)?;
-                let result = session.judge(def, &out, t0);
-                steps.push(result.clone());
-                on_event(OrchestratorEvent::SmokeStep { index: i, total: planned.len(), step: result });
-            }
-            let pass = steps.iter().filter(|s| s.verdict == "PASS").count();
-            let fail = steps.iter().filter(|s| s.verdict == "FAIL" || s.verdict == "TIMEOUT").count();
-            let report = steps.len() - pass - fail;
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            on_event(OrchestratorEvent::SmokeDone { profile: p.name.clone(), pass, fail, report, elapsed_ms });
+        let mut steps: Vec<OrchestratorRunResult> = Vec::new();
+        for (i, name) in planned.iter().enumerate() {
+            let def = p.commands.iter().find(|c| &c.name == *name).unwrap();
+            let t0 = Instant::now();
+            let out = session.run_actions(&def.actions, None)?;
+            let result = session.judge(def, &out, t0);
+            steps.push(result.clone());
+            on_event(OrchestratorEvent::SmokeStep { index: i, total: planned.len(), step: result });
+        }
+        let pass = steps.iter().filter(|s| s.verdict == "PASS").count();
+        let fail = steps.iter().filter(|s| s.verdict == "FAIL" || s.verdict == "TIMEOUT").count();
+        let report = steps.len() - pass - fail;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        on_event(OrchestratorEvent::SmokeDone { profile: p.name.clone(), pass, fail, report, elapsed_ms });
 
-            Ok(json!({
-                "profile": p.name,
-                "steps": steps,
-                "passed": pass,
-                "failed": fail,
-                "report": report,
-                "allPassed": fail == 0 && pass > 0,
-                "elapsedMs": elapsed_ms,
-            }))
-        })();
-        self.busy.store(false, Ordering::Release);
-        result
+        Ok(json!({
+            "profile": p.name,
+            "steps": steps,
+            "passed": pass,
+            "failed": fail,
+            "report": report,
+            "allPassed": fail == 0 && pass > 0,
+            "elapsedMs": elapsed_ms,
+        }))
     }
 
     /// Run a free-form action sequence (the `sequence` tool action).
@@ -236,12 +265,8 @@ impl OrchestratorManager {
         options: &Value,
     ) -> Result<Value, String> {
         let session = self.require_session(connection_id)?;
-        if self.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return Err("A smoke run is already in progress".into());
-        }
-        let result = crate::orchestrator_sequence::run_sequence(&session, actions, options);
-        self.busy.store(false, Ordering::Release);
-        result
+        let _guard = self.acquire_busy()?;
+        crate::orchestrator_sequence::run_sequence(&session, actions, options)
     }
 
     /// Utility used by checksum tests and the HTTP layer to explain a frame.
@@ -250,20 +275,70 @@ impl OrchestratorManager {
     }
 }
 
-/// Load every `*.json` profile from a directory.
+const EMBEDDED_PROFILES: &[(&str, &str)] = &[
+    ("frame-demo.json", include_str!("../../src/orchestrator/profiles/frame-demo.json")),
+    ("text-console.json", include_str!("../../src/orchestrator/profiles/text-console.json")),
+];
+
+fn parse_valid_profile(label: &str, text: &str) -> Option<OrchestratorProfile> {
+    match serde_json::from_str::<OrchestratorProfile>(text) {
+        Ok(profile) => {
+            if let Some(f) = &profile.frame {
+                if f.length == 0 || f.checksum_index >= f.length {
+                    eprintln!(
+                        "orchestrator: skipped {label}: invalid frame descriptor (length={}, checksumIndex={})",
+                        f.length, f.checksum_index
+                    );
+                    return None;
+                }
+            }
+            Some(profile)
+        }
+        Err(err) => {
+            eprintln!("orchestrator: skipped {label}: {err}");
+            None
+        }
+    }
+}
+
+/// Load every `*.json` profile from a directory, falling back to the built-in
+/// demo profiles embedded in the binary when the directory is missing or empty.
 pub fn load_profiles(dir: &std::path::Path) -> Vec<OrchestratorProfile> {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else { return out; };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
-        match std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| serde_json::from_str::<OrchestratorProfile>(&text).map_err(|e| e.to_string()))
-        {
-            Ok(profile) => out.push(profile),
-            Err(err) => eprintln!("orchestrator: skipped {}: {err}", path.display()),
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    if let Some(profile) = parse_valid_profile(&path.display().to_string(), &text) {
+                        out.push(profile);
+                    }
+                }
+                Err(err) => eprintln!("orchestrator: skipped {}: {err}", path.display()),
+            }
+        }
+    }
+    if out.is_empty() {
+        for (name, text) in EMBEDDED_PROFILES {
+            if let Some(profile) = parse_valid_profile(name, text) {
+                out.push(profile);
+            }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_profiles_falls_back_to_embedded_when_dir_missing() {
+        let missing = std::env::temp_dir().join("serialkit-nonexistent-profiles-dir");
+        let profiles = load_profiles(&missing);
+        assert!(profiles.len() >= 2, "expected built-in embedded profiles, got {}", profiles.len());
+        assert!(profiles.iter().any(|p| p.name == "frame-demo"));
+        assert!(profiles.iter().any(|p| p.name == "text-console"));
+    }
 }

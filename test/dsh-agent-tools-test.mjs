@@ -170,6 +170,17 @@ await check('hub-host spawns uartd hub and drains stderr', async () => {
   assert(source.includes('keepDraining'), 'hub-host must keep draining stderr')
 })
 
+await check('DSH /uart proxy blocks SSRF double-slash and backslash paths', async () => {
+  const { internals } = await import('../dsh-plugin/index.js')
+  const hub = 'http://127.0.0.1:8787'
+  const ok = internals.resolveProxyTarget(hub, '/uart/api/health?x=1')
+  assert(ok && ok.origin === hub && ok.pathname === '/api/health' && ok.search === '?x=1', `valid path failed: ${ok}`)
+  const doubleSlash = internals.resolveProxyTarget(hub, '/uart//169.254.169.254/latest/meta-data/')
+  assert(doubleSlash && doubleSlash.origin === hub, `double-slash must stay on hub origin (got ${doubleSlash})`)
+  const backslash = internals.resolveProxyTarget(hub, '/uart/\\evil.com/path')
+  assert(backslash === null, `backslash authority injection must be rejected (got ${backslash})`)
+})
+
 if (failures > 0) {
   console.error(`\n${failures} check(s) failed`)
   process.exit(1)

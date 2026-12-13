@@ -12,10 +12,31 @@
 
 运行时是原生 Rust 守护进程 `uartd`，无任何 Node 第三方运行依赖。
 
-## 安装
+## 快速上手（小白零环境友好）
+
+### 方式 1：零环境开箱即用（无需安装 Node.js / Rust / Python）
+
+直接前往 [GitHub Releases](https://github.com/SamyiHu/serialkit/releases/latest) 下载对应系统的单文件压缩包：
+
+- **Windows**：解压 `uartd-win32-x64.zip`，**直接双击 `uartd.exe`** 即可自动启动并在浏览器打开串口控制台。
+- **macOS / Linux**：解压后在终端运行 `./uartd`（或 `./uartd hub --open`）。
+- **免 Node 接入 MCP**：在 AI 客户端配置里直接填 `"command": "/path/to/uartd", "args": ["stdio"]`。
+
+### 方式 2：已有 Node.js（`>= 18`，免编译）
+
+免全局安装，一条命令直接打开网页控制台：
+
+```bash
+npx -y serialkit hub --open
+```
+
+或全局安装：
 
 ```bash
 npm install -g serialkit
+serialkit doctor            # 一键体检：检查二进制、串口列表与系统权限
+serialkit hub --open        # 启动并自动打开浏览器串口控制台
+serialkit config            # 一键生成 Claude / Cursor / VS Code 可粘贴的 MCP 配置
 ```
 
 DSH（DeepSeek Harness）内安装：
@@ -24,32 +45,40 @@ DSH（DeepSeek Harness）内安装：
 dsh plugin --profile desktop add serialkit
 ```
 
-守护进程按平台拆成小包（`optionalDependencies`），**安装时不编译**。
+守护进程按平台拆成预编译小包（`optionalDependencies`），**安装时不编译**（Windows ARM64 会自动回退到 x64 转译运行）。
 
 | 平台 | 包 |
 |---|---|
-| Windows x64 | `serialkit-uartd-win32-x64` |
+| Windows x64 / arm64 | `serialkit-uartd-win32-x64` |
 | Linux x64 / arm64（静态） | `serialkit-uartd-linux-*` |
 | macOS Intel / Apple Silicon | `serialkit-uartd-darwin-*` |
 
 从源码安装：`npm run build && npm run build:rust`。
 
-Linux 需要串口权限：`sudo usermod -aG dialout $USER`，重新登录后生效。
+### 常见环境兜底排查
+
+- **Windows**：请使用支持数据传输的 USB 线（非纯充电线）；若设备管理器出现黄色感叹号，请安装对应 USB 转串口驱动（CH340 / CP2102 / FTDI）；若提示 `Access is denied`，说明该 COM 口被其它串口助手占用，先关闭再连。
+- **Linux**：普通用户需加入串口组：`sudo usermod -aG dialout $USER`，然后**重新登录**生效。
+- **一键自检**：运行 `serialkit doctor`（或独立版 `./uartd doctor`）可立即查看检测到的串口和权限状态。
 
 ## 在 MCP 客户端里用
+
+运行 `serialkit config`（或 `serialkit config claude` / `cursor` / `vscode` / `windsurf`）直接复制配置，或手动写入：
 
 ```json
 {
   "mcpServers": {
-    "serial": { "command": "serialkit", "args": [] }
+    "serial": { "command": "npx", "args": ["-y", "serialkit"] }
   }
 }
 ```
 
+（若已全局安装 `npm i -g serialkit`，可改用 `"command": "serialkit", "args": []`，启动更快。）
+
 只要浏览器控制台、不用 MCP 客户端：
 
 ```bash
-serialkit-hub --port 8787     # 打开 http://127.0.0.1:8787
+serialkit-hub --open          # 自动打开 http://127.0.0.1:8787
 ```
 
 ## 工具

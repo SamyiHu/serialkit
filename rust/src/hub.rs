@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
@@ -20,23 +20,47 @@ use crate::model::SerialConfig;
 use crate::serial::SerialManager;
 use crate::util::{json_error, now_iso};
 
+const SSE_QUEUE_CAP: usize = 512;
+const MAX_CONCURRENT_REQUESTS: usize = 96;
+const MAX_JSON_BODY: usize = 1_048_576;
+
+#[derive(Clone, Debug)]
+struct SseEvent {
+    seq: Option<u64>,
+    connection_id: Option<String>,
+    block: String,
+}
+
 pub struct HubState {
     pub manager: Arc<SerialManager>,
     pub orchestrator: Arc<OrchestratorManager>,
     pub monitors: Arc<crate::monitor::MonitorRegistry>,
     pub active: Mutex<Option<String>>,
     pub owns_port: Mutex<bool>,
+    conn_op_lock: Mutex<()>,
     pub frames: Mutex<VecDeque<Value>>,
     pub history: Mutex<VecDeque<Value>>,
     pub seq: AtomicU64,
-    sse: Mutex<Vec<mpsc::Sender<String>>>,
+    sse: Mutex<Vec<mpsc::SyncSender<SseEvent>>>,
     pub started_at: String,
     pub max_frames: usize,
     pub max_history: usize,
+    pub loopback_only: bool,
+    pub auth_token: Option<String>,
 }
 
 impl HubState {
+    #[allow(dead_code)]
     pub fn new(manager: Arc<SerialManager>, profiles_dir: &std::path::Path) -> Arc<Self> {
+        Self::new_with_security(manager, profiles_dir, true, None)
+    }
+
+    pub fn new_with_security(
+        manager: Arc<SerialManager>,
+        profiles_dir: &std::path::Path,
+        loopback_only: bool,
+        auth_token: Option<String>,
+    ) -> Arc<Self> {
         let orchestrator = OrchestratorManager::new(manager.clone(), profiles_dir);
         let state = Arc::new(Self {
             manager: manager.clone(),
@@ -44,6 +68,7 @@ impl HubState {
             monitors: crate::monitor::MonitorRegistry::new(),
             active: Mutex::new(None),
             owns_port: Mutex::new(false),
+            conn_op_lock: Mutex::new(()),
             frames: Mutex::new(VecDeque::new()),
             history: Mutex::new(VecDeque::new()),
             seq: AtomicU64::new(0),
@@ -51,7 +76,31 @@ impl HubState {
             started_at: now_iso(),
             max_frames: 2000,
             max_history: 20000,
+            loopback_only,
+            auth_token,
         });
+
+        // Clean up monitors, orchestrator, and active state if the serial port
+        // disappears unexpectedly (e.g. USB unplug).
+        let weak_close = Arc::downgrade(&state);
+        manager.add_close_hook(Arc::new(move |cid: &str| {
+            let Some(st) = weak_close.upgrade() else { return; };
+            st.monitors.stop_if_running(cid);
+            st.orchestrator.detach_connection(cid);
+            let was_active = {
+                let mut active = st.active.lock().unwrap();
+                if active.as_deref() == Some(cid) {
+                    active.take();
+                    *st.owns_port.lock().unwrap() = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if was_active {
+                st.broadcast_close(Some(cid));
+            }
+        }));
 
         // Bridge serial frames into the hub buffers and the SSE fan-out.
         let subscription = manager.subscribe();
@@ -86,18 +135,46 @@ impl HubState {
                     "id: {seq}\nevent: frame\ndata: {}\n\n",
                     serde_json::to_string(&payload).unwrap_or_default()
                 );
-                let mut subs = bridge.sse.lock().unwrap();
-                subs.retain(|tx| tx.send(block.clone()).is_ok());
+                bridge.send_sse(SseEvent {
+                    seq: Some(seq),
+                    connection_id: Some(connection_id),
+                    block,
+                });
             }
         });
 
         state
     }
 
-    fn subscribe_sse(&self) -> mpsc::Receiver<String> {
-        let (tx, rx) = mpsc::channel();
+    fn subscribe_sse(&self) -> mpsc::Receiver<SseEvent> {
+        let (tx, rx) = mpsc::sync_channel(SSE_QUEUE_CAP);
         self.sse.lock().unwrap().push(tx);
         rx
+    }
+
+    fn send_sse(&self, event: SseEvent) {
+        let mut subs = self.sse.lock().unwrap();
+        subs.retain(|tx| match tx.try_send(event.clone()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        });
+    }
+
+    /// Re-decode buffered Hub replay/history frames for `connection_id` after a
+    /// live encoding switch so `/api/frames` and `/api/history` match the new encoding.
+    fn redecode_hub_buffers(&self, connection_id: &str, encoding: &str) {
+        for buf in [&self.frames, &self.history] {
+            let mut guard = buf.lock().unwrap();
+            for entry in guard.iter_mut() {
+                if entry.get("connectionId").and_then(|v| v.as_str()) != Some(connection_id) {
+                    continue;
+                }
+                if let Some(raw) = entry.get("raw").and_then(|v| v.as_str()) {
+                    let bytes = crate::encoding::parse_hex(raw);
+                    entry["data"] = json!(crate::encoding::decode(&bytes, encoding));
+                }
+            }
+        }
     }
 
     /// Broadcast an `event: orchestrator` block to every SSE client, matching the Node
@@ -123,9 +200,11 @@ impl HubState {
             }),
         };
         let block = format!("event: orchestrator\ndata: {}\n\n", payload);
-        let mut subs = self.sse.lock().unwrap();
-        subs.retain(|tx| tx.send(block.clone()).is_ok());
-        let _ = connection_id;
+        self.send_sse(SseEvent {
+            seq: None,
+            connection_id: connection_id.map(|s| s.to_string()),
+            block,
+        });
     }
 
     fn broadcast_close(&self, connection_id: Option<&str>) {
@@ -133,24 +212,42 @@ impl HubState {
             "event: close\ndata: {}\n\n",
             json!({ "connectionId": connection_id })
         );
-        let mut subs = self.sse.lock().unwrap();
-        subs.retain(|tx| tx.send(block.clone()).is_ok());
+        self.send_sse(SseEvent {
+            seq: None,
+            connection_id: connection_id.map(|s| s.to_string()),
+            block,
+        });
     }
 }
 
-/// Blocking reader that turns SSE channel messages into a response body.
+/// Blocking reader that turns SSE channel messages into a response body,
+/// deduplicating replayed frames and applying optional `connectionId` filtering.
 struct SseBody {
-    rx: mpsc::Receiver<String>,
+    rx: mpsc::Receiver<SseEvent>,
     pending: Vec<u8>,
+    min_seq: u64,
+    conn_filter: Option<String>,
 }
 
 impl Read for SseBody {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.pending.is_empty() {
+        while self.pending.is_empty() {
             match self.rx.recv_timeout(std::time::Duration::from_secs(15)) {
-                Ok(chunk) => self.pending = chunk.into_bytes(),
+                Ok(ev) => {
+                    if let Some(seq) = ev.seq {
+                        if seq <= self.min_seq {
+                            continue;
+                        }
+                    }
+                    if let (Some(want), Some(got)) = (&self.conn_filter, &ev.connection_id) {
+                        if want != got {
+                            continue;
+                        }
+                    }
+                    self.pending = ev.block.into_bytes();
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    self.pending = b"event: ping\ndata: {}\n\n".to_vec()
+                    self.pending = b"event: ping\ndata: {}\n\n".to_vec();
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
             }
@@ -162,7 +259,15 @@ impl Read for SseBody {
     }
 }
 
-pub fn serve(state: Arc<HubState>, addr: &str) -> std::io::Result<()> {
+struct WorkerGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn serve(state: Arc<HubState>, addr: &str, open_browser: bool) -> std::io::Result<()> {
     let server = Server::http(addr).map_err(|e| {
         // tiny_http boxes the error without raw_os_error; carry the text so the
         // launcher can detect WSAEADDRINUSE (10048) for port fallback.
@@ -173,13 +278,27 @@ pub fn serve(state: Arc<HubState>, addr: &str) -> std::io::Result<()> {
             std::io::Error::new(std::io::ErrorKind::Other, message)
         }
     })?;
-    eprintln!("UART hub listening on http://{addr}");
-  // Machine-readable line for the DSH host plugin (same marker as dist/hub.js).
-  eprintln!("HUB_URL=http://{addr}");
+    let url = format!("http://{addr}");
+    eprintln!("UART hub listening on {url}");
+    // Machine-readable line for the DSH host plugin (same marker as dist/hub.js).
+    eprintln!("HUB_URL={url}");
+    if open_browser {
+        eprintln!("Opening SerialKit Web Console in your browser: {url}");
+        crate::util::open_in_browser(&url);
+    }
 
+    let active_workers = Arc::new(AtomicUsize::new(0));
     for request in server.incoming_requests() {
+        let prev = active_workers.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_REQUESTS {
+            active_workers.fetch_sub(1, Ordering::AcqRel);
+            let _ = respond_json(request, 503, json_error("Too many concurrent requests"));
+            continue;
+        }
         let state = Arc::clone(&state);
+        let guard = WorkerGuard(Arc::clone(&active_workers));
         thread::spawn(move || {
+            let _guard = guard;
             if let Err(err) = handle(state, request) {
                 eprintln!("request failed: {err}");
             }
@@ -230,13 +349,29 @@ fn handle_orchestrator(
     }
     if *method == Method::Post && path == "/api/orchestrator/connect" {
         let body = match read_json(&mut request) {
-            Ok(v) => v, Err(e) => return respond_json(request, 400, json_error(e)),
+            Ok(v) => v,
+            Err((code, e)) => return respond_json(request, code, json_error(e)),
         };
         let profile = body.get("profile").and_then(|v| v.as_str()).unwrap_or("");
         if profile.is_empty() { return respond_json(request, 400, json_error("profile is required")); }
-        let path_arg = body.get("path").and_then(|v| v.as_str());
+        let _op = state.conn_op_lock.lock().unwrap();
+        let active = state.active.lock().unwrap().clone();
+        let path_arg = body.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
         let baud = body.get("baudRate").and_then(|v| v.as_u64()).map(|v| v as u32);
-        let conn = body.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string()).or(active);
+        let explicit_conn = body.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string());
+        // If caller explicitly specified a different serial `path` than the active
+        // connection, open that port instead of silently attaching to the active one.
+        let conn = if explicit_conn.is_some() {
+            explicit_conn
+        } else if let Some(req_path) = path_arg {
+            active.as_ref().and_then(|cid| {
+                state.manager.info(cid)
+                    .filter(|info| info.status == "open" && info.config.path == req_path)
+                    .map(|_| cid.clone())
+            })
+        } else {
+            active
+        };
         match state.orchestrator.connect(profile, path_arg, baud, conn) {
             Ok((id, opened)) => {
                 // Only adopt as the Hub's active connection if it changed.
@@ -253,14 +388,22 @@ fn handle_orchestrator(
                     "active": active_summary(&state),
                 }))
             }
-            Err(e) => respond_json(request, 500, json_error(e)),
+            Err(e) => respond_json(request, classify_error(&e), json_error(e)),
         }
     } else if *method == Method::Post && path == "/api/orchestrator/disconnect" {
         let body = match read_json(&mut request) {
-            Ok(v) => v, Err(e) => return respond_json(request, 400, json_error(e)),
+            Ok(v) => v,
+            Err((code, e)) => return respond_json(request, code, json_error(e)),
         };
+        let _op = state.conn_op_lock.lock().unwrap();
+        let active = state.active.lock().unwrap().clone();
         let wants_close = body.get("closePort").and_then(|v| v.as_bool()).unwrap_or(false);
         let close_port = wants_close && *state.owns_port.lock().unwrap();
+        if close_port {
+            if let Some(ref cid) = active {
+                state.monitors.stop_if_running(cid);
+            }
+        }
         match state.orchestrator.disconnect(active.clone(), close_port) {
             Ok(()) => {
                 if close_port {
@@ -275,11 +418,12 @@ fn handle_orchestrator(
                     "active": active_summary(&state),
                 }))
             }
-            Err(e) => respond_json(request, 500, json_error(e)),
+            Err(e) => respond_json(request, classify_error(&e), json_error(e)),
         }
     } else if *method == Method::Post && path == "/api/orchestrator/run" {
         let body = match read_json(&mut request) {
-            Ok(v) => v, Err(e) => return respond_json(request, 400, json_error(e)),
+            Ok(v) => v,
+            Err((code, e)) => return respond_json(request, code, json_error(e)),
         };
         let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
         if name.is_empty() { return respond_json(request, 400, json_error("name is required")); }
@@ -287,44 +431,50 @@ fn handle_orchestrator(
             return respond_json(request, 409, json_error("No Orchestrator session. Connect a profile first."));
         }
         if state.orchestrator.busy() {
-            return respond_json(request, 409, json_error("A smoke run is already in progress"));
+            return respond_json(request, 409, json_error("An orchestrator run is already in progress"));
         }
         match state.orchestrator.run_command(active.clone(), name) {
             Ok(result) => respond_json(request, 200, json!({ "ok": true, "result": result })),
-            Err(e) => respond_json(request, 500, json_error(e)),
+            Err(e) => respond_json(request, classify_error(&e), json_error(e)),
         }
     } else if *method == Method::Post && path == "/api/orchestrator/smoke" {
         let body = match read_json(&mut request) {
-            Ok(v) => v, Err(e) => return respond_json(request, 400, json_error(e)),
+            Ok(v) => v,
+            Err((code, e)) => return respond_json(request, code, json_error(e)),
         };
         if !state.orchestrator.status(active.clone()).get("connected").and_then(|v| v.as_bool()).unwrap_or(false) {
             return respond_json(request, 409, json_error("No Orchestrator session. Connect a profile first."));
         }
         if state.orchestrator.busy() {
-            return respond_json(request, 409, json_error("A smoke run is already in progress"));
+            return respond_json(request, 409, json_error("An orchestrator run is already in progress"));
         }
         let low = body.get("includeLowPower").and_then(|v| v.as_bool()).unwrap_or(false);
         let conn = active.clone();
         let emit = |event: OrchestratorEvent| state.broadcast_orchestrator(&event, conn.as_deref());
         match state.orchestrator.run_smoke(active.clone(), low, &emit) {
             Ok(result) => respond_json(request, 200, json!({ "ok": true, "result": result })),
-            Err(e) => respond_json(request, 500, json_error(e)),
+            Err(e) => respond_json(request, classify_error(&e), json_error(e)),
         }
     } else if *method == Method::Post && path == "/api/orchestrator/sequence" {
         let body = match read_json(&mut request) {
-            Ok(v) => v, Err(e) => return respond_json(request, 400, json_error(e)),
+            Ok(v) => v,
+            Err((code, e)) => return respond_json(request, code, json_error(e)),
         };
         if !state.orchestrator.status(active.clone()).get("connected").and_then(|v| v.as_bool()).unwrap_or(false) {
             return respond_json(request, 409, json_error("No orchestrator session. Connect a profile first."));
         }
-        let actions = body.get("actions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let actions = body.get("actions")
+            .or_else(|| body.get("steps"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
         if actions.is_empty() {
             return respond_json(request, 400, json_error("actions[] is required"));
         }
         let options = body.get("options").cloned().unwrap_or(json!({}));
         match state.orchestrator.run_sequence(active.clone(), &actions, &options) {
             Ok(result) => respond_json(request, 200, json!({ "ok": true, "result": result })),
-            Err(e) => respond_json(request, 500, json_error(e)),
+            Err(e) => respond_json(request, classify_error(&e), json_error(e)),
         }
     } else {
         respond_json(request, 404, json_error(format!("Not found: {method} {path}")))
@@ -336,6 +486,10 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
     let path = url.split('?').next().unwrap_or("/").to_string();
     let query = url.split('?').nth(1).unwrap_or("").to_string();
     let method = request.method().clone();
+
+    if let Err((code, msg)) = check_request_security(&request, &state, &method, &path) {
+        return respond_json(request, code, json_error(msg));
+    }
 
     // Orchestrator routes use a path prefix; handle them before the exact-match
     // table. `/api/dut*` stays as a one-release alias for existing clients.
@@ -401,15 +555,13 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
             let since = params.get("sinceSeq").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
             let direction = params.get("direction").cloned().unwrap_or_else(|| "all".into());
             let frames = state.frames.lock().unwrap();
-            let mut list: Vec<Value> = frames
+            let matched: Vec<&Value> = frames
                 .iter()
                 .filter(|f| f.get("seq").and_then(|v| v.as_u64()).unwrap_or(0) > since)
                 .filter(|f| direction == "all" || f.get("direction").and_then(|v| v.as_str()) == Some(direction.as_str()))
-                .cloned()
                 .collect();
-            if limit > 0 && list.len() > limit {
-                list = list.split_off(list.len() - limit);
-            }
+            let start = if limit > 0 && matched.len() > limit { matched.len() - limit } else { 0 };
+            let list: Vec<Value> = matched[start..].iter().map(|v| (*v).clone()).collect();
             respond_json(request, 200, json!({ "ok": true, "seq": state.seq.load(Ordering::Relaxed), "frames": list }))
         }
         (Method::Get, "/api/history") => {
@@ -433,23 +585,29 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
         (Method::Post, "/api/connect") => {
             let body: Value = match read_json(&mut request) {
                 Ok(v) => v,
-                Err(err) => return respond_json(request, 400, json_error(err)),
+                Err((code, err)) => return respond_json(request, code, json_error(err)),
             };
             let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if path.is_empty() {
                 return respond_json(request, 400, json_error("path is required"));
             }
 
+            let _op = state.conn_op_lock.lock().unwrap();
+
             // Hand-over: reuse an already-open session on the same path instead of
             // closing and reopening (which can fail transiently on Windows COM handles).
             let existing = state.active.lock().unwrap().clone();
             if let Some(ref cur_id) = existing {
-                let connections = state.manager.list_connections();
-                if let Some(cur) = connections.iter().find(|c| &c.id == cur_id) {
+                if let Some(cur) = state.manager.info(cur_id) {
                     if cur.config.path == path && cur.status == "open" {
-                        let _ = state.manager.reconfigure(cur_id, &body);
+                        if let Err(err) = state.manager.reconfigure(cur_id, &body) {
+                            return respond_json(request, classify_error(&err), json_error(err));
+                        }
+                        if let Some(enc) = body.get("encoding").and_then(|v| v.as_str()) {
+                            state.redecode_hub_buffers(cur_id, enc);
+                        }
                         *state.owns_port.lock().unwrap() = true;
-                        let info = state.manager.list_connections().into_iter().find(|c| &c.id == cur_id);
+                        let info = state.manager.info(cur_id);
                         return respond_json(request, 200, json!({
                             "ok": true,
                             "connectionId": cur_id,
@@ -458,7 +616,9 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
                         }));
                     }
                 }
-                // Single-connection policy: close previous connection on a different path.
+                // Single-connection policy: clean up monitor/orchestrator and close previous connection.
+                state.monitors.stop_if_running(cur_id);
+                state.orchestrator.detach_connection(cur_id);
                 let _ = state.manager.close(cur_id);
                 *state.active.lock().unwrap() = None;
                 *state.owns_port.lock().unwrap() = false;
@@ -477,14 +637,32 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
             if let Some(v) = body.get("stopBits").and_then(|v| v.as_u64()) {
                 config.stop_bits = v as u8;
             }
-            for (key, field) in [("parity", "parity"), ("encoding", "encoding"), ("protocol", "protocol")] {
-                if let Some(v) = body.get(key).and_then(|v| v.as_str()) {
-                    match field {
-                        "parity" => config.parity = v.to_string(),
-                        "encoding" => config.encoding = v.to_string(),
-                        _ => config.protocol = v.to_string(),
-                    }
-                }
+            if let Some(v) = body.get("parity").and_then(|v| v.as_str()) {
+                config.parity = v.to_string();
+            }
+            if let Some(v) = body.get("encoding").and_then(|v| v.as_str()) {
+                config.encoding = v.to_string();
+            }
+            if let Some(v) = body.get("protocol").and_then(|v| v.as_str()) {
+                config.protocol = v.to_string();
+            }
+            if let Some(v) = body.get("delimiter").and_then(|v| v.as_str()) {
+                config.delimiter = Some(v.to_string());
+            }
+            if let Some(v) = body.get("frameStart").and_then(|v| v.as_str()) {
+                config.frame_start = Some(v.to_string());
+            }
+            if let Some(v) = body.get("frameEnd").and_then(|v| v.as_str()) {
+                config.frame_end = Some(v.to_string());
+            }
+            if let Some(v) = body.get("bufferSize").and_then(|v| v.as_u64()) {
+                config.buffer_size = (v as usize).clamp(1, 50_000);
+            }
+            if let Some(v) = body.get("dtr").and_then(|v| v.as_bool()) {
+                config.dtr = v;
+            }
+            if let Some(v) = body.get("rts").and_then(|v| v.as_bool()) {
+                config.rts = v;
             }
 
             match state.manager.open(config) {
@@ -493,29 +671,32 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
                     *state.owns_port.lock().unwrap() = true;
                     respond_json(request, 200, json!({ "ok": true, "connectionId": id, "info": info }))
                 }
-                Err(err) => respond_json(request, 500, json_error(err)),
+                Err(err) => respond_json(request, classify_error(&err), json_error(err)),
             }
         }
         (Method::Post, "/api/write") => {
             let body: Value = match read_json(&mut request) {
                 Ok(v) => v,
-                Err(err) => return respond_json(request, 400, json_error(err)),
+                Err((code, err)) => return respond_json(request, code, json_error(err)),
             };
             let active = state.active.lock().unwrap().clone();
             let Some(id) = active else {
                 return respond_json(request, 409, json_error("Not connected"));
             };
             let data = body.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            if data.is_empty() {
+                return respond_json(request, 400, json_error("data is required"));
+            }
             let encoding = body.get("encoding").and_then(|v| v.as_str());
             match state.manager.write(&id, data, encoding) {
                 Ok((written, raw)) => respond_json(request, 200, json!({ "ok": true, "bytesWritten": written, "raw": raw })),
-                Err(err) => respond_json(request, 500, json_error(err)),
+                Err(err) => respond_json(request, classify_error(&err), json_error(err)),
             }
         }
         (Method::Post, "/api/timeline") => {
             let body: Value = match read_json(&mut request) {
                 Ok(v) => v,
-                Err(err) => return respond_json(request, 400, json_error(err)),
+                Err((code, err)) => return respond_json(request, code, json_error(err)),
             };
             let active = state.active.lock().unwrap().clone();
             let Some(id) = active else {
@@ -529,7 +710,7 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
         (Method::Post, "/api/monitor/start") => {
             let body: Value = match read_json(&mut request) {
                 Ok(v) => v,
-                Err(err) => return respond_json(request, 400, json_error(err)),
+                Err((code, err)) => return respond_json(request, code, json_error(err)),
             };
             let active = state.active.lock().unwrap().clone();
             let Some(id) = active else {
@@ -538,7 +719,7 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
             let log_path = body.get("logPath").and_then(|v| v.as_str());
             match state.monitors.start(&state.manager, &id, log_path) {
                 Ok(path) => respond_json(request, 200, json!({ "ok": true, "logPath": path })),
-                Err(err) => respond_json(request, 409, json_error(err)),
+                Err(err) => respond_json(request, classify_error(&err), json_error(err)),
             }
         }
         (Method::Post, "/api/monitor/stop") => {
@@ -554,16 +735,15 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
         (Method::Post, "/api/visualize") => {
             let body: Value = match read_json(&mut request) {
                 Ok(v) => v,
-                Err(err) => return respond_json(request, 400, json_error(err)),
+                Err((code, err)) => return respond_json(request, code, json_error(err)),
             };
             let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("timeline");
             let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("Serial report");
-            let out = body.get("outputPath").and_then(|v| v.as_str()).map(|s| s.to_string())
-                .unwrap_or_else(|| {
-                    let stamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
-                    format!("{kind}_{stamp}.html")
-                });
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+            let safe_kind = if kind == "smoke" { "smoke" } else { "timeline" };
+            let default_name = format!("{safe_kind}_{stamp}.html");
+            let requested = body.get("outputPath").and_then(|v| v.as_str());
             let html = if kind == "smoke" {
                 let result = body.get("result").cloned().unwrap_or(json!({}));
                 crate::mcp_extra::render_smoke_html(title, &result)
@@ -574,15 +754,15 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
                 let meta = format!("{} frames", messages.len());
                 crate::mcp_extra::render_timeline_html(title, &meta, &messages)
             };
-            match crate::mcp_extra::write_report(&out, &html) {
+            match crate::mcp_extra::write_report(requested, &default_name, &html) {
                 Ok(path) => respond_json(request, 200, json!({ "ok": true, "htmlPath": path })),
-                Err(err) => respond_json(request, 500, json_error(err)),
+                Err(err) => respond_json(request, classify_error(&err), json_error(err)),
             }
         }
         (Method::Post, "/api/capture") => {
             let body: Value = match read_json(&mut request) {
                 Ok(v) => v,
-                Err(err) => return respond_json(request, 400, json_error(err)),
+                Err((code, err)) => return respond_json(request, code, json_error(err)),
             };
             let active = state.active.lock().unwrap().clone();
             let Some(id) = active else {
@@ -590,13 +770,13 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
             };
             match crate::capture::capture(&state.manager, &id, &body) {
                 Ok(result) => respond_json(request, 200, result),
-                Err(err) => respond_json(request, 500, json_error(err)),
+                Err(err) => respond_json(request, classify_error(&err), json_error(err)),
             }
         }
         (Method::Post, "/api/signals") => {
             let body: Value = match read_json(&mut request) {
                 Ok(v) => v,
-                Err(err) => return respond_json(request, 400, json_error(err)),
+                Err((code, err)) => return respond_json(request, code, json_error(err)),
             };
             let active = state.active.lock().unwrap().clone();
             let Some(id) = active else {
@@ -607,24 +787,30 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
             let rts = body.get("rts").and_then(|v| v.as_bool());
             match state.manager.set_signals(&id, brk, dtr, rts) {
                 Ok(()) => respond_json(request, 200, json!({ "ok": true, "signals": body })),
-                Err(err) => respond_json(request, 500, json_error(err)),
+                Err(err) => respond_json(request, classify_error(&err), json_error(err)),
             }
         }
         (Method::Post, "/api/config") => {
             let body: Value = match read_json(&mut request) {
                 Ok(v) => v,
-                Err(err) => return respond_json(request, 400, json_error(err)),
+                Err((code, err)) => return respond_json(request, code, json_error(err)),
             };
             let active = state.active.lock().unwrap().clone();
             let Some(id) = active else {
                 return respond_json(request, 409, json_error("Not connected"));
             };
             match state.manager.reconfigure(&id, &body) {
-                Ok(info) => respond_json(request, 200, json!({ "ok": true, "info": info })),
-                Err(err) => respond_json(request, 500, json_error(err)),
+                Ok(info) => {
+                    if let Some(enc) = body.get("encoding").and_then(|v| v.as_str()) {
+                        state.redecode_hub_buffers(&id, enc);
+                    }
+                    respond_json(request, 200, json!({ "ok": true, "info": info }))
+                }
+                Err(err) => respond_json(request, classify_error(&err), json_error(err)),
             }
         }
         (Method::Post, "/api/detach") => {
+            let _op = state.conn_op_lock.lock().unwrap();
             let prev = state.active.lock().unwrap().take();
             *state.owns_port.lock().unwrap() = false;
             state.frames.lock().unwrap().clear();
@@ -632,10 +818,15 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
             respond_json(request, 200, json!({ "ok": true, "detached": true, "closedPort": false }))
         }
         (Method::Post, "/api/disconnect") => {
+            let _op = state.conn_op_lock.lock().unwrap();
             let active = state.active.lock().unwrap().take();
             let owned = *state.owns_port.lock().unwrap();
             *state.owns_port.lock().unwrap() = false;
             state.frames.lock().unwrap().clear();
+            if let Some(ref id) = active {
+                state.monitors.stop_if_running(id);
+                state.orchestrator.detach_connection(id);
+            }
             state.broadcast_close(active.as_deref());
             if let Some(id) = active {
                 if owned {
@@ -651,6 +842,7 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
             // Subscribe before snapshotting frames so no live frame is lost between replay and stream.
             let rx = state.subscribe_sse();
             let mut initial = String::from("retry: 2000\n\n");
+            let mut max_replayed_seq = since_seq;
             {
                 let frames = state.frames.lock().unwrap();
                 for f in frames.iter() {
@@ -661,12 +853,20 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
                             continue;
                         }
                     }
+                    if seq > max_replayed_seq {
+                        max_replayed_seq = seq;
+                    }
                     if let Ok(text) = serde_json::to_string(f) {
                         initial.push_str(&format!("id: {seq}\nevent: frame\ndata: {text}\n\n"));
                     }
                 }
             }
-            let body = SseBody { rx, pending: initial.into_bytes() };
+            let body = SseBody {
+                rx,
+                pending: initial.into_bytes(),
+                min_seq: max_replayed_seq,
+                conn_filter,
+            };
             // data_length: None → chunked transfer, which is what SSE needs.
             let headers = vec![
                 header("Content-Type", "text/event-stream; charset=utf-8"),
@@ -698,6 +898,9 @@ fn resolve_public_dir() -> std::path::PathBuf {
             candidates.push(dir.join("public"));
             candidates.push(dir.join("../../dist/hub/public"));
             candidates.push(dir.join("../../src/hub/public"));
+            // Installed as optional platform package next to host serialkit package:
+            // node_modules/serialkit-uartd-<os>-<arch>/uartd
+            candidates.push(dir.join("../serialkit/dist/hub/public"));
         }
     }
     candidates.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| {
@@ -705,44 +908,212 @@ fn resolve_public_dir() -> std::path::PathBuf {
     })
 }
 
-fn serve_file(request: tiny_http::Request, rel: &str) -> std::io::Result<()> {
-    let base = resolve_public_dir();
-    let Ok(canon_base) = std::fs::canonicalize(&base) else {
-        return respond_json(request, 404, json_error("Not found"));
-    };
-    let candidate = canon_base.join(rel);
-    let Ok(canon_file) = std::fs::canonicalize(&candidate) else {
-        return respond_json(request, 404, json_error("Not found"));
-    };
-    // Prevent path traversal outside publicDir (e.g. /static/../../package.json).
-    if !canon_file.starts_with(&canon_base) {
-        return respond_json(request, 403, json_error("Forbidden"));
-    }
-    if !canon_file.is_file() {
-        return respond_json(request, 404, json_error("Not found"));
-    }
-    match std::fs::read(&canon_file) {
-        Ok(bytes) => {
-            let mime = match canon_file.extension().and_then(|e| e.to_str()) {
-                Some("html") => "text/html; charset=utf-8",
-                Some("js") => "text/javascript; charset=utf-8",
-                Some("css") => "text/css; charset=utf-8",
-                Some("svg") => "image/svg+xml",
-                _ => "application/octet-stream",
-            };
-            request.respond(Response::from_data(bytes).with_header(header("Content-Type", mime)))
-        }
-        Err(_) => respond_json(request, 404, json_error("Not found")),
+/// Built-in Web Console assets compiled directly into `uartd` so standalone
+/// single-file binaries and global npm installs always serve the UI even
+/// without `dist/hub/public` on disk.
+fn embedded_public_asset(rel: &str) -> Option<(&'static [u8], &'static str)> {
+    match rel {
+        "index.html" => Some((
+            include_bytes!("../../src/hub/public/index.html"),
+            "text/html; charset=utf-8",
+        )),
+        "app.js" => Some((
+            include_bytes!("../../src/hub/public/app.js"),
+            "text/javascript; charset=utf-8",
+        )),
+        "uart-ui.js" => Some((
+            include_bytes!("../../src/hub/public/uart-ui.js"),
+            "text/javascript; charset=utf-8",
+        )),
+        _ => None,
     }
 }
 
-fn read_json(request: &mut tiny_http::Request) -> Result<Value, String> {
-    let mut body = String::new();
-    request.as_reader().take(1_000_000).read_to_string(&mut body).map_err(|e| e.to_string())?;
+fn serve_file(request: tiny_http::Request, rel: &str) -> std::io::Result<()> {
+    if rel.is_empty() || rel.contains("..") || rel.contains('\\') || rel.starts_with('/') {
+        return respond_json(request, 403, json_error("Forbidden"));
+    }
+    let base = resolve_public_dir();
+    if let Ok(canon_base) = std::fs::canonicalize(&base) {
+        let candidate = canon_base.join(rel);
+        if let Ok(canon_file) = std::fs::canonicalize(&candidate) {
+            // Prevent path traversal outside publicDir (e.g. /static/../../package.json).
+            if !canon_file.starts_with(&canon_base) {
+                return respond_json(request, 403, json_error("Forbidden"));
+            }
+            if canon_file.is_file() {
+                if let Ok(bytes) = std::fs::read(&canon_file) {
+                    let mime = match canon_file.extension().and_then(|e| e.to_str()) {
+                        Some("html") => "text/html; charset=utf-8",
+                        Some("js") => "text/javascript; charset=utf-8",
+                        Some("css") => "text/css; charset=utf-8",
+                        Some("svg") => "image/svg+xml",
+                        _ => "application/octet-stream",
+                    };
+                    return request
+                        .respond(Response::from_data(bytes).with_header(header("Content-Type", mime)));
+                }
+            }
+        }
+    }
+    if let Some((bytes, mime)) = embedded_public_asset(rel) {
+        return request
+            .respond(Response::from_data(bytes.to_vec()).with_header(header("Content-Type", mime)));
+    }
+    respond_json(request, 404, json_error("Not found"))
+}
+
+fn header_value<'a>(request: &'a tiny_http::Request, name: &str) -> Option<&'a str> {
+    request
+        .headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str().trim())
+}
+
+fn is_allowed_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    let bare = if let Some(rest) = h.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inner, _)) => inner,
+            None => return false,
+        }
+    } else {
+        h.split(':').next().unwrap_or("")
+    };
+    matches!(bare, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    if o.starts_with("dsh-app://") {
+        return true;
+    }
+    let rest = o
+        .strip_prefix("http://")
+        .or_else(|| o.strip_prefix("https://"));
+    let Some(authority) = rest else {
+        return false;
+    };
+    // Reject paths/userinfo in Origin header.
+    if authority.contains('/') || authority.contains('@') {
+        return false;
+    }
+    is_allowed_host(authority)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_request_security(
+    request: &tiny_http::Request,
+    state: &HubState,
+    method: &Method,
+    path: &str,
+) -> Result<(), (u16, String)> {
+    // 1. Defend against DNS rebinding on loopback bindings.
+    if state.loopback_only {
+        if let Some(host) = header_value(request, "Host") {
+            if !is_allowed_host(host) {
+                return Err((403, format!("Forbidden Host header: {host}")));
+            }
+        }
+    }
+
+    // 2. Defend against cross-site browser CSRF.
+    if let Some(sfs) = header_value(request, "Sec-Fetch-Site") {
+        if sfs.eq_ignore_ascii_case("cross-site") {
+            return Err((403, "Forbidden cross-site request".into()));
+        }
+    }
+    if let Some(origin) = header_value(request, "Origin") {
+        if !is_allowed_origin(origin) {
+            return Err((403, format!("Forbidden Origin: {origin}")));
+        }
+    }
+
+    // 3. Require application/json on mutating requests so simple cross-origin
+    //    forms / text/plain POSTs are rejected before touching any state.
+    if matches!(method, Method::Post | Method::Put | Method::Patch) {
+        let ct = header_value(request, "Content-Type").unwrap_or("");
+        let ct_lower = ct.to_ascii_lowercase();
+        if ct_lower.starts_with("text/plain")
+            || ct_lower.starts_with("application/x-www-form-urlencoded")
+            || ct_lower.starts_with("multipart/form-data")
+        {
+            return Err((415, "Content-Type must be application/json".into()));
+        }
+        let body_len = request.body_length().unwrap_or(0);
+        if body_len > 0 && !ct_lower.starts_with("application/json") {
+            return Err((415, "Content-Type must be application/json".into()));
+        }
+    }
+
+    // 4. Optional Bearer token auth (mandatory whenever bound to a non-loopback host).
+    if let Some(expected) = &state.auth_token {
+        if path.starts_with("/api/") || path.starts_with("/events/") {
+            let provided = header_value(request, "Authorization")
+                .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+                .unwrap_or("");
+            if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                return Err((401, "Unauthorized".into()));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn classify_error(err: &str) -> u16 {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("already in progress")
+        || lower.contains("already running")
+        || lower.contains("not open")
+        || lower.contains("not connected")
+    {
+        409
+    } else if lower.contains("unknown orchestrator profile")
+        || lower.contains("not in profile")
+        || lower.contains("not found")
+    {
+        404
+    } else if lower.contains("invalid")
+        || lower.contains("required")
+        || lower.contains("output path")
+        || lower.contains("extension")
+    {
+        400
+    } else {
+        500
+    }
+}
+
+fn read_json(request: &mut tiny_http::Request) -> Result<Value, (u16, String)> {
+    let mut raw = Vec::new();
+    request
+        .as_reader()
+        .take((MAX_JSON_BODY + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| (400, e.to_string()))?;
+    if raw.len() > MAX_JSON_BODY {
+        return Err((413, "Request body exceeds 1 MB limit".into()));
+    }
+    let body = String::from_utf8(raw).map_err(|e| (400, format!("Invalid UTF-8 body: {e}")))?;
     if body.trim().is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_str(&body).map_err(|e| format!("Invalid JSON body: {e}"))
+    serde_json::from_str(&body).map_err(|e| (400, format!("Invalid JSON body: {e}")))
 }
 
 fn respond_json(request: tiny_http::Request, status: u16, body: Value) -> std::io::Result<()> {
@@ -842,7 +1213,7 @@ mod tests {
 
         // Verify SSE subscriber received frames in order.
         let first = rx.recv_timeout(std::time::Duration::from_secs(1)).expect("SSE frame");
-        assert!(first.contains("event: frame") && first.contains("FRAME-0"), "got: {first}");
+        assert!(first.block.contains("event: frame") && first.block.contains("FRAME-0"), "got: {}", first.block);
     }
 
     #[test]
@@ -862,13 +1233,38 @@ mod tests {
             Some("c1"),
         );
         let ev = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
-        assert!(ev.contains("\"kind\":\"smoke-done\""));
-        assert!(ev.contains("\"summary\""));
-        assert!(ev.contains("\"passed\":2"));
-        assert!(ev.contains("\"allPassed\":true"));
+        assert!(ev.block.contains("\"kind\":\"smoke-done\""));
+        assert!(ev.block.contains("\"summary\""));
+        assert!(ev.block.contains("\"passed\":2"));
+        assert!(ev.block.contains("\"allPassed\":true"));
 
         state.broadcast_close(Some("c1"));
         let bye = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
-        assert!(bye.contains("event: close") && bye.contains("\"connectionId\":\"c1\""));
+        assert!(bye.block.contains("event: close") && bye.block.contains("\"connectionId\":\"c1\""));
+    }
+
+    #[test]
+    fn host_and_origin_validation_blocks_rebinding_and_csrf() {
+        assert!(is_allowed_host("127.0.0.1:8787"));
+        assert!(is_allowed_host("localhost:8787"));
+        assert!(is_allowed_host("[::1]:8787"));
+        assert!(!is_allowed_host("evil.com"));
+        assert!(!is_allowed_host("127.0.0.1.evil.com:8787"));
+
+        assert!(is_allowed_origin("http://127.0.0.1:8787"));
+        assert!(is_allowed_origin("http://localhost:3000"));
+        assert!(is_allowed_origin("dsh-app://local"));
+        assert!(!is_allowed_origin("https://evil.com"));
+        assert!(!is_allowed_origin("http://127.0.0.1@evil.com"));
+    }
+
+    #[test]
+    fn embedded_public_assets_are_bundled() {
+        let (html, mime) = embedded_public_asset("index.html").expect("index.html embedded");
+        assert!(mime.starts_with("text/html"));
+        assert!(std::str::from_utf8(html).unwrap().contains("SerialKit"));
+        assert!(embedded_public_asset("app.js").is_some());
+        assert!(embedded_public_asset("uart-ui.js").is_some());
+        assert!(embedded_public_asset("../package.json").is_none());
     }
 }

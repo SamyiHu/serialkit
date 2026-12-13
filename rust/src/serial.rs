@@ -21,9 +21,10 @@ pub struct Subscription(pub mpsc::Receiver<(String, SerialMessage)>);
 
 struct Conn {
     config: SerialConfig,
-    port: Option<Box<dyn SerialPort>>,
+    tx_port: Arc<Mutex<Option<Box<dyn SerialPort>>>>,
     opened_at: String,
     status: String,
+    error: Option<String>,
     message_count: u64,
     last_activity: Option<String>,
     messages: VecDeque<SerialMessage>,
@@ -32,16 +33,35 @@ struct Conn {
     reader: Option<thread::JoinHandle<()>>,
 }
 
+const SUBSCRIBER_QUEUE_CAP: usize = 4096;
+
 pub struct SerialManager {
     inner: Mutex<HashMap<String, Conn>>,
-    subscribers: Mutex<Vec<mpsc::Sender<(String, SerialMessage)>>>,
+    subscribers: Mutex<Vec<mpsc::SyncSender<(String, SerialMessage)>>>,
     /// Raw RX byte hooks, keyed by connection id. Each hook gets the raw chunk
     /// before framing/decoding — the Orchestrator engine needs bytes to parse its own
     /// frames and checksum. `u64` is a registration token for removal.
     raw_hooks: Mutex<HashMap<String, Vec<(u64, Arc<dyn Fn(&[u8]) + Send + Sync>)>>>,
+    /// Callbacks invoked when a reader thread terminates unexpectedly (e.g. USB unplug).
+    close_hooks: Mutex<Vec<Arc<dyn Fn(&str) + Send + Sync>>>,
     next_hook: AtomicU64,
     next_id: AtomicU64,
-    seq: AtomicU64,
+}
+
+fn validate_serial_params(data_bits: u8, stop_bits: u8, parity: &str, protocol: &str) -> Result<(), String> {
+    if !matches!(data_bits, 5 | 6 | 7 | 8) {
+        return Err(format!("invalid dataBits {data_bits}: expected 5, 6, 7, or 8"));
+    }
+    if !matches!(stop_bits, 1 | 2) {
+        return Err(format!("invalid stopBits {stop_bits}: expected 1 or 2"));
+    }
+    if !matches!(parity, "none" | "odd" | "even") {
+        return Err(format!("invalid parity '{parity}': expected none, odd, or even"));
+    }
+    if !matches!(protocol, "raw" | "line" | "delimiter" | "modbus-rtu" | "hex-frame" | "slip") {
+        return Err(format!("invalid protocol '{protocol}': expected raw, line, delimiter, modbus-rtu, hex-frame, or slip"));
+    }
+    Ok(())
 }
 
 /// Re-decode buffered messages from their raw bytes after an encoding change.
@@ -59,23 +79,38 @@ impl SerialManager {
             inner: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(Vec::new()),
             raw_hooks: Mutex::new(HashMap::new()),
+            close_hooks: Mutex::new(Vec::new()),
             next_hook: AtomicU64::new(1),
             next_id: AtomicU64::new(1),
-            seq: AtomicU64::new(0),
         })
     }
 
     pub fn subscribe(&self) -> Subscription {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(SUBSCRIBER_QUEUE_CAP);
         self.subscribers.lock().unwrap().push(tx);
         Subscription(rx)
     }
 
-    /// Fan a message out to all subscribers. Used by the reader loop and by
-    /// capture tests that simulate a device stream without real hardware.
+    /// Register a callback invoked when a connection drops unexpectedly (e.g. USB unplug).
+    pub fn add_close_hook(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        self.close_hooks.lock().unwrap().push(hook);
+    }
+
+    fn dispatch_close(&self, connection_id: &str) {
+        let hooks: Vec<Arc<dyn Fn(&str) + Send + Sync>> = self.close_hooks.lock().unwrap().clone();
+        for hook in hooks {
+            hook(connection_id);
+        }
+    }
+
+    /// Fan a message out to all subscribers using non-blocking bounded sends so
+    /// one stalled consumer cannot exhaust daemon memory.
     pub fn emit_message(&self, message: SerialMessage) {
         let mut subs = self.subscribers.lock().unwrap();
-        subs.retain(|tx| tx.send((message.connection_id.clone(), message.clone())).is_ok());
+        subs.retain(|tx| match tx.try_send((message.connection_id.clone(), message.clone())) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        });
     }
 
     /// Register a raw RX byte hook for a connection. Returns a token used to
@@ -134,6 +169,7 @@ impl SerialManager {
     }
 
     pub fn open(self: &Arc<Self>, config: SerialConfig) -> Result<(String, ConnectionInfo), String> {
+        validate_serial_params(config.data_bits, config.stop_bits, &config.parity, &config.protocol)?;
         let mut port = serialport::new(&config.path, config.baud_rate)
             .data_bits(match config.data_bits {
                 5 => DataBits::Five,
@@ -149,7 +185,7 @@ impl SerialManager {
             })
             .timeout(Duration::from_millis(20))
             .open()
-            .map_err(|e| format!("open {}: {e}", config.path))?;
+            .map_err(|e| friendly_open_error(&config.path, &e))?;
 
         let _ = port.write_data_terminal_ready(config.dtr);
         let _ = port.write_request_to_send(config.rts);
@@ -161,6 +197,7 @@ impl SerialManager {
         let id = format!("c{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let opened_at = crate::util::now_iso();
         let stop = Arc::new(AtomicBool::new(false));
+        let tx_port = Arc::new(Mutex::new(Some(port)));
 
         let framing = Framing::from_config(
             &config.protocol,
@@ -169,42 +206,44 @@ impl SerialManager {
             config.frame_end.as_deref(),
         );
         let pending_framing = Arc::new(Mutex::new(None));
-        let reader = {
-            let manager = Arc::clone(self);
-            let id = id.clone();
-            let stop = Arc::clone(&stop);
-            let pending_framing = Arc::clone(&pending_framing);
-            let buffer_size = config.buffer_size;
-            thread::spawn(move || {
-                manager.read_loop(id, reader_port, framing, pending_framing, buffer_size, stop)
-            })
-        };
-
         let info = ConnectionInfo {
             id: id.clone(),
             config: config.clone(),
             status: "open".into(),
-            opened_at,
+            opened_at: opened_at.clone(),
             message_count: 0,
             last_activity: None,
             error: None,
         };
 
+        let buffer_size = config.buffer_size.max(1);
         self.inner.lock().unwrap().insert(
             id.clone(),
             Conn {
                 config,
-                port: Some(port),
-                opened_at: info.opened_at.clone(),
+                tx_port: Arc::clone(&tx_port),
+                opened_at,
                 status: "open".into(),
+                error: None,
                 message_count: 0,
                 last_activity: None,
                 messages: VecDeque::new(),
-                stop,
-                pending_framing,
-                reader: Some(reader),
+                stop: Arc::clone(&stop),
+                pending_framing: Arc::clone(&pending_framing),
+                reader: None,
             },
         );
+
+        let reader = {
+            let manager = Arc::clone(self);
+            let id = id.clone();
+            thread::spawn(move || {
+                manager.read_loop(id, reader_port, framing, pending_framing, buffer_size, stop)
+            })
+        };
+        if let Some(conn) = self.inner.lock().unwrap().get_mut(&id) {
+            conn.reader = Some(reader);
+        }
 
         Ok((id, info))
     }
@@ -221,6 +260,8 @@ impl SerialManager {
         let mut framer = Framer::new(framing);
         let mut clock = IdleClock::default();
         let mut chunk = [0u8; 4096];
+        let mut consecutive_errors: u32 = 0;
+        let mut fatal_error: Option<String> = None;
 
         while !stop.load(Ordering::Relaxed) {
             if let Some(next_framing) = pending_framing.lock().unwrap().take() {
@@ -230,8 +271,11 @@ impl SerialManager {
                 framer = Framer::new(next_framing);
             }
             match port.read(&mut chunk) {
-                Ok(0) => {}
+                Ok(0) => {
+                    consecutive_errors = 0;
+                }
                 Ok(n) => {
+                    consecutive_errors = 0;
                     clock.mark();
                     let bytes = &chunk[..n];
                     // Raw hooks (Orchestrator byte parser) see bytes before framing.
@@ -242,6 +286,7 @@ impl SerialManager {
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    consecutive_errors = 0;
                     // Silence boundary for gap-based framing.
                     let gap = clock.idle_ms();
                     if gap >= 10 && gap != u64::MAX {
@@ -251,11 +296,32 @@ impl SerialManager {
                         clock.mark();
                     }
                 }
-                Err(_) => {
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::Interrupted
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    consecutive_errors += 1;
+                    let immediate_disconnect = matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::NotConnected
+                            | std::io::ErrorKind::PermissionDenied
+                    );
+                    if immediate_disconnect || consecutive_errors >= 5 {
+                        fatal_error = Some(e.to_string());
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
                 }
             }
         }
@@ -264,10 +330,29 @@ impl SerialManager {
             self.record(&id, &frame, buffer_size);
         }
 
-        let mut guard = self.inner.lock().unwrap();
-        if let Some(conn) = guard.get_mut(&id) {
-            conn.status = "closed".into();
-            conn.port = None;
+        // Explicitly drop the reader handle first so Windows can re-enumerate
+        // the COM port immediately after USB replug.
+        drop(port);
+
+        let unexpected = !stop.load(Ordering::Relaxed);
+        let tx_port = {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(conn) = guard.get_mut(&id) {
+                conn.status = "closed".into();
+                if fatal_error.is_some() {
+                    conn.error = fatal_error;
+                }
+                Some(Arc::clone(&conn.tx_port))
+            } else {
+                None
+            }
+        };
+        if let Some(tp) = tx_port {
+            *tp.lock().unwrap() = None;
+        }
+        if unexpected {
+            self.raw_hooks.lock().unwrap().remove(&id);
+            self.dispatch_close(&id);
         }
     }
 
@@ -278,21 +363,22 @@ impl SerialManager {
         // A zero-length frame carries no information; storing it only produces
         // blank rows in the UI.
         if bytes.is_empty() { return; }
-        let encoding = self.inner.lock().unwrap()
-            .get(id)
-            .map(|c| c.config.encoding.clone())
-            .unwrap_or_else(|| "utf8".into());
-        let message = SerialMessage {
-            timestamp: crate::util::now_iso(),
-            connection_id: id.to_string(),
-            data: encoding::decode(bytes, &encoding),
-            raw: encoding::hex_upper(bytes),
-            length: bytes.len(),
-            direction: Direction::Rx,
-        };
-
-        {
+        let timestamp = crate::util::now_iso();
+        let raw = encoding::hex_upper(bytes);
+        let message = {
             let mut guard = self.inner.lock().unwrap();
+            let encoding = guard
+                .get(id)
+                .map(|c| c.config.encoding.as_str())
+                .unwrap_or("utf8");
+            let message = SerialMessage {
+                timestamp,
+                connection_id: id.to_string(),
+                data: encoding::decode(bytes, encoding),
+                raw,
+                length: bytes.len(),
+                direction: Direction::Rx,
+            };
             if let Some(conn) = guard.get_mut(id) {
                 conn.message_count += 1;
                 conn.last_activity = Some(message.timestamp.clone());
@@ -304,24 +390,32 @@ impl SerialManager {
                     conn.messages.drain(..excess);
                 }
             }
-        }
+            message
+        };
 
-        let mut subs = self.subscribers.lock().unwrap();
-        subs.retain(|tx| tx.send((id.to_string(), message.clone())).is_ok());
+        self.emit_message(message);
     }
 
     pub fn write(&self, id: &str, data: &str, encoding_override: Option<&str>) -> Result<(usize, String), String> {
-        let mut guard = self.inner.lock().unwrap();
-        let conn = guard.get_mut(id).ok_or_else(|| format!("connection {id} not found"))?;
-        if conn.status != "open" {
-            return Err(format!("connection {id} is {}", conn.status));
-        }
-        let encoding = encoding_override.unwrap_or(&conn.config.encoding).to_string();
-        let bytes = encoding::encode(data, &encoding);
+        let (tx_port, encoding) = {
+            let guard = self.inner.lock().unwrap();
+            let conn = guard.get(id).ok_or_else(|| format!("connection {id} not found"))?;
+            if conn.status != "open" {
+                return Err(format!("connection {id} is {}", conn.status));
+            }
+            let enc = encoding_override.unwrap_or(&conn.config.encoding).to_string();
+            (Arc::clone(&conn.tx_port), enc)
+        };
+
+        let bytes = encoding::try_encode(data, &encoding)?;
         let raw = encoding::hex_upper(&bytes);
-        let port = conn.port.as_mut().ok_or("port is not open")?;
-        port.write_all(&bytes).map_err(|e| format!("write failed: {e}"))?;
-        let _ = port.flush();
+
+        {
+            let mut port_guard = tx_port.lock().unwrap();
+            let port = port_guard.as_mut().ok_or("port is not open")?;
+            port.write_all(&bytes).map_err(|e| format!("write failed: {e}"))?;
+            let _ = port.flush();
+        }
 
         let message = SerialMessage {
             timestamp: crate::util::now_iso(),
@@ -331,16 +425,20 @@ impl SerialManager {
             length: bytes.len(),
             direction: Direction::Tx,
         };
-        let buffer_size = conn.config.buffer_size;
-        conn.message_count += 1;
-        conn.last_activity = Some(message.timestamp.clone());
-        conn.messages.push_back(message.clone());
-        let headroom = (buffer_size / 4).max(64);
-        if conn.messages.len() > buffer_size + headroom {
-            let excess = conn.messages.len() - buffer_size;
-            conn.messages.drain(..excess);
+        {
+            let mut guard = self.inner.lock().unwrap();
+            if let Some(conn) = guard.get_mut(id) {
+                let buffer_size = conn.config.buffer_size.max(1);
+                conn.message_count += 1;
+                conn.last_activity = Some(message.timestamp.clone());
+                conn.messages.push_back(message.clone());
+                let headroom = (buffer_size / 4).max(64);
+                if conn.messages.len() > buffer_size + headroom {
+                    let excess = conn.messages.len() - buffer_size;
+                    conn.messages.drain(..excess);
+                }
+            }
         }
-        drop(guard);
 
         // Fan TX frames out to subscribers (SSE, history, capture/timeline includeTx).
         self.emit_message(message);
@@ -349,28 +447,56 @@ impl SerialManager {
     }
 
     pub fn set_signals(&self, id: &str, brk: Option<bool>, dtr: Option<bool>, rts: Option<bool>) -> Result<(), String> {
-        let mut guard = self.inner.lock().unwrap();
-        let conn = guard.get_mut(id).ok_or_else(|| format!("connection {id} not found"))?;
-        let port = conn.port.as_mut().ok_or("port is not open")?;
-        if let Some(v) = brk {
-            if v {
-                port.set_break().map_err(|e| e.to_string())?;
-            } else {
-                port.clear_break().map_err(|e| e.to_string())?;
+        let tx_port = {
+            let guard = self.inner.lock().unwrap();
+            let conn = guard.get(id).ok_or_else(|| format!("connection {id} not found"))?;
+            Arc::clone(&conn.tx_port)
+        };
+        {
+            let mut port_guard = tx_port.lock().unwrap();
+            let port = port_guard.as_mut().ok_or("port is not open")?;
+            if let Some(v) = brk {
+                if v {
+                    port.set_break().map_err(|e| e.to_string())?;
+                } else {
+                    port.clear_break().map_err(|e| e.to_string())?;
+                }
+            }
+            if let Some(v) = dtr {
+                port.write_data_terminal_ready(v).map_err(|e| e.to_string())?;
+            }
+            if let Some(v) = rts {
+                port.write_request_to_send(v).map_err(|e| e.to_string())?;
             }
         }
-        if let Some(v) = dtr {
-            port.write_data_terminal_ready(v).map_err(|e| e.to_string())?;
-            conn.config.dtr = v;
-        }
-        if let Some(v) = rts {
-            port.write_request_to_send(v).map_err(|e| e.to_string())?;
-            conn.config.rts = v;
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(conn) = guard.get_mut(id) {
+            if let Some(v) = dtr { conn.config.dtr = v; }
+            if let Some(v) = rts { conn.config.rts = v; }
         }
         Ok(())
     }
 
     pub fn reconfigure(&self, id: &str, updates: &serde_json::Value) -> Result<ConnectionInfo, String> {
+        if let Some(proto) = updates.get("protocol").and_then(|v| v.as_str()) {
+            validate_serial_params(8, 1, "none", proto)?;
+        }
+
+        // Apply baud rate to the OS handle outside `self.inner` so slow drivers
+        // never block RX reads or status queries, and propagate errors cleanly.
+        if let Some(v) = updates.get("baudRate").and_then(|v| v.as_u64()) {
+            let tx_port = {
+                let guard = self.inner.lock().unwrap();
+                let conn = guard.get(id).ok_or_else(|| format!("connection {id} not found"))?;
+                Arc::clone(&conn.tx_port)
+            };
+            let mut port_guard = tx_port.lock().unwrap();
+            if let Some(port) = port_guard.as_mut() {
+                port.set_baud_rate(v as u32)
+                    .map_err(|e| format!("set baudRate {v}: {e}"))?;
+            }
+        }
+
         let mut guard = self.inner.lock().unwrap();
         let conn = guard.get_mut(id).ok_or_else(|| format!("connection {id} not found"))?;
         // When the encoding changes, re-decode every buffered frame from its
@@ -417,25 +543,40 @@ impl SerialManager {
         }
         if let Some(v) = updates.get("baudRate").and_then(|v| v.as_u64()) {
             conn.config.baud_rate = v as u32;
-            if let Some(port) = conn.port.as_mut() {
-                let _ = port.set_baud_rate(v as u32);
-            }
         }
         Ok(conn.info(id))
     }
 
     pub fn close(&self, id: &str) -> Result<(), String> {
-        let mut guard = self.inner.lock().unwrap();
-        let conn = guard.get_mut(id).ok_or_else(|| format!("connection {id} not found"))?;
+        let conn = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.remove(id).ok_or_else(|| format!("connection {id} not found"))?
+        };
         conn.stop.store(true, Ordering::Relaxed);
-        conn.port = None;
-        conn.status = "closed".into();
+        *conn.tx_port.lock().unwrap() = None;
         self.raw_hooks.lock().unwrap().remove(id);
-        if let Some(handle) = conn.reader.take() {
-            drop(guard);
+        if let Some(handle) = conn.reader {
             let _ = handle.join();
         }
         Ok(())
+    }
+
+    /// Close all open connections cleanly (used on daemon shutdown).
+    #[allow(dead_code)]
+    pub fn close_all(&self) {
+        let ids: Vec<String> = self.inner.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            let _ = self.close(&id);
+        }
+    }
+
+    pub fn is_open(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|c| c.status == "open")
+            .unwrap_or(false)
     }
 
     pub fn list_connections(&self) -> Vec<ConnectionInfo> {
@@ -453,15 +594,17 @@ impl SerialManager {
         match guard.get(id) {
             None => Vec::new(),
             Some(conn) => {
-                let list: Vec<SerialMessage> = conn.messages.iter().cloned().collect();
-                match count {
-                    Some(n) if n > 0 && list.len() > n => list[list.len() - n..].to_vec(),
-                    _ => list,
-                }
+                let len = conn.messages.len();
+                let skip = match count {
+                    Some(n) if n > 0 && len > n => len - n,
+                    _ => 0,
+                };
+                conn.messages.iter().skip(skip).cloned().collect()
             }
         }
     }
 
+    #[allow(dead_code)]
     pub fn message_count(&self, id: &str) -> u64 {
         self.inner.lock().unwrap().get(id).map(|c| c.message_count).unwrap_or(0)
     }
@@ -476,7 +619,7 @@ impl Conn {
             opened_at: self.opened_at.clone(),
             message_count: self.message_count,
             last_activity: self.last_activity.clone(),
-            error: None,
+            error: self.error.clone(),
         }
     }
 }
@@ -531,9 +674,10 @@ mod tests {
         let id = "c-idle".to_string();
         let conn = Conn {
             config: SerialConfig::default(),
-            port: None,
+            tx_port: Arc::new(Mutex::new(None)),
             opened_at: "2026-01-01T00:00:00.000Z".into(),
             status: "open".into(),
+            error: None,
             message_count: 0,
             last_activity: None,
             messages: VecDeque::new(),
@@ -559,9 +703,10 @@ mod tests {
         config.encoding = "utf8".into();
         let conn = Conn {
             config,
-            port: None,
+            tx_port: Arc::new(Mutex::new(None)),
             opened_at: "2026-01-01T00:00:00.000Z".into(),
             status: "open".into(),
+            error: None,
             message_count: 1,
             last_activity: None,
             messages: VecDeque::from(vec![frame("B2E2")]),
@@ -585,4 +730,64 @@ mod tests {
         let after = manager.messages(&id, None);
         assert_eq!(after.last().unwrap().data, "测", "new frames use current encoding");
     }
+
+    #[test]
+    fn friendly_open_error_appends_actionable_hints() {
+        let perm = serialport::Error::new(
+            serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied),
+            "Access is denied. (os error 5)",
+        );
+        let msg = friendly_open_error("COM3", &perm);
+        assert!(msg.starts_with("open COM3:"));
+        assert!(msg.contains("hint:"), "expected hint in: {msg}");
+
+        let missing = serialport::Error::new(
+            serialport::ErrorKind::NoDevice,
+            "The system cannot find the file specified.",
+        );
+        let msg2 = friendly_open_error("COM99", &missing);
+        assert!(msg2.contains("hint:"), "expected hint in: {msg2}");
+    }
+}
+
+/// Format serial open errors with beginner-friendly troubleshooting hints while
+/// preserving the original `open <path>: <err>` prefix.
+fn friendly_open_error(path: &str, err: &serialport::Error) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let is_perm = matches!(
+        err.kind(),
+        serialport::ErrorKind::Io(std::io::ErrorKind::PermissionDenied)
+    ) || lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("os error 5")
+        || lower.contains("busy");
+    let is_missing = matches!(
+        err.kind(),
+        serialport::ErrorKind::NoDevice | serialport::ErrorKind::Io(std::io::ErrorKind::NotFound)
+    ) || lower.contains("not found")
+        || lower.contains("cannot find")
+        || lower.contains("no such file")
+        || lower.contains("os error 2");
+
+    if is_perm {
+        #[cfg(target_os = "linux")]
+        return format!(
+            "open {path}: {raw} (hint: run 'sudo usermod -aG dialout $USER' then re-login, or close other apps using this port)"
+        );
+        #[cfg(target_os = "windows")]
+        return format!(
+            "open {path}: {raw} (hint: port is likely busy in another serial monitor/IDE — close it and retry, or check USB-UART driver)"
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        return format!(
+            "open {path}: {raw} (hint: port may be in use by another app or lack permission)"
+        );
+    }
+    if is_missing {
+        return format!(
+            "open {path}: {raw} (hint: device unplugged or port name changed — refresh ports and check USB data cable/driver)"
+        );
+    }
+    format!("open {path}: {raw}")
 }
