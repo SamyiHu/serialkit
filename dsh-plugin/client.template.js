@@ -590,7 +590,11 @@ window.__ModuleLoader__.load({
           if (event.button !== 0) return
           if (event.target instanceof Element && event.target.closest('button') !== null) return
           event.preventDefault()
-          const start = { x: event.clientX, y: event.clientY, rect }
+          const liveNode = boxRef.current
+          const liveRect = liveNode
+            ? clamp({ ...rect, w: liveNode.offsetWidth || rect.w, h: liveNode.offsetHeight || rect.h })
+            : rect
+          const start = { x: event.clientX, y: event.clientY, rect: liveRect }
           drag.current = start
           const move = (moveEvent) => {
             const base = drag.current
@@ -623,8 +627,10 @@ window.__ModuleLoader__.load({
         if (typeof dragCleanup.current === 'function') dragCleanup.current()
       }, [])
 
-      // Sync & persist a resize made with the native CSS handle (debounced so
-      // dragging does not thrash localStorage or snap back to stale dimensions).
+      // Persist a resize made with the native CSS handle (debounced). Never call
+      // setRect() inside ResizeObserver: with border/fractional DPI rounding,
+      // writing offsetWidth back into inline width/height creates a +2px/frame
+      // infinite growth feedback loop.
       useEffect(() => {
         const node = boxRef.current
         if (node === null || typeof ResizeObserver === 'undefined') return undefined
@@ -633,23 +639,29 @@ window.__ModuleLoader__.load({
           const w = node.offsetWidth
           const ht = node.offsetHeight
           if (w <= 0 || ht <= 0) return
-          setRect((current) => (current.w === w && current.h === ht ? current : { ...current, w, h: ht }))
           clearTimeout(saveTimer)
           saveTimer = setTimeout(() => {
-            const next = { x: node.offsetLeft, y: node.offsetTop, w: node.offsetWidth, h: node.offsetHeight }
+            const next = clamp({ x: node.offsetLeft, y: node.offsetTop, w: node.offsetWidth, h: node.offsetHeight })
             writeStorage(RECT_KEY, JSON.stringify(next))
-          }, 150)
+          }, 200)
         })
         observer.observe(node)
         return () => {
           clearTimeout(saveTimer)
           observer.disconnect()
         }
-      }, [])
+      }, [clamp])
 
       // Shrinking the host window must not leave the console half off-screen.
       useEffect(() => {
-        const onResize = () => setRect((current) => clamp(current))
+        const onResize = () => {
+          const node = boxRef.current
+          setRect((current) => clamp({
+            ...current,
+            w: node?.offsetWidth || current.w,
+            h: node?.offsetHeight || current.h,
+          }))
+        }
         window.addEventListener('resize', onResize)
         return () => window.removeEventListener('resize', onResize)
       }, [clamp])
@@ -666,10 +678,13 @@ window.__ModuleLoader__.load({
           ref: boxRef,
           style: {
             position: 'fixed',
+            boxSizing: 'border-box',
             left: `${rect.x}px`,
             top: `${rect.y}px`,
             width: `${rect.w}px`,
             height: `${rect.h}px`,
+            maxWidth: 'calc(100vw - 16px)',
+            maxHeight: `calc(100vh - ${TOP_SAFE + 8}px)`,
             display: 'flex',
             flexDirection: 'column',
             background: 'var(--dsw-alias-bg-layer-1)',

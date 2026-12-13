@@ -199,9 +199,13 @@ check('dual-instance guards exist for responder and repeat-send', () => {
   assert.match(ui, /__uartAutoOwners/, 'uart-ui must coordinate repeat-send timer ownership across views')
 })
 
-check('the float window rect is clamped into the current viewport', () => {
+check('the float window rect is clamped into the current viewport and avoids resize feedback loops', () => {
   const source = read('dsh-plugin/client.template.js')
   assert.match(source, /function loadRect\(\)[\s\S]*?Math\.min\(Math\.max\(wanted\.x, 8\)/, 'loadRect must clamp a restored rect')
+  assert.match(source, /boxSizing:\s*'border-box'/, 'FloatingWindow must use border-box sizing')
+  const roBlock = source.match(/new ResizeObserver\(\(\) => \{[\s\S]*?\}\)/)?.[0] ?? ''
+  assert.ok(roBlock.length > 0, 'ResizeObserver block missing')
+  assert.ok(!roBlock.includes('setRect('), 'ResizeObserver must not call setRect() (causes infinite growth loop)')
 })
 
 if (failures > 0) {
