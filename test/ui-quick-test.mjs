@@ -79,13 +79,20 @@ try {
   })
 
   await check('a quick command is added and persisted', async () => {
-    const raw = await evaluate(`(() => {
-      window.prompt = () => '测试指令'
+    const raw = await evaluate(`(async () => {
       const area = document.querySelector('.uart-textarea')
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
       setter.call(area, 'AT+VERSION?')
       area.dispatchEvent(new Event('input', { bubbles: true }))
       document.querySelector('.uart-quick-add').click()
+      const modalInput = document.querySelector('.uart-modal-input')
+      if (modalInput) {
+        const inputSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+        inputSetter.call(modalInput, '测试指令')
+        modalInput.dispatchEvent(new Event('input', { bubbles: true }))
+        document.querySelector('.uart-modal-actions .is-primary')?.click()
+      }
+      await new Promise((r) => setTimeout(r, 30))
       const chips = [...document.querySelectorAll('.uart-quick-chip')].map(c => c.textContent.replace('×','').trim())
       const saved = JSON.parse(localStorage.getItem('mcp-uart.ui') || '{}')
       return JSON.stringify({ chips, saved: saved.quick ?? null })
@@ -105,7 +112,7 @@ try {
   await check('in-tape search highlights and jumps', async () => {
     // Connect so the fake hub starts streaming the PING frames we search for.
     await evaluate(`(() => {
-      const input = document.querySelector('#uart-path')
+      const input = document.querySelector('.uart-port-input-row input, #uart-path')
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
       setter.call(input, 'COM1')
       input.dispatchEvent(new Event('input', { bubbles: true }))
@@ -331,7 +338,7 @@ try {
   })
 
   await check('rules, field dissector, auto-responder, reset macros, bookmarks, and plotter work', async () => {
-    const raw = await evaluate(`(() => {
+    const raw = await evaluate(`(async () => {
       document.querySelector('[data-tab="monitor"]')?.click()
       const macroIds = [...document.querySelectorAll('[data-macro]')].map(b => b.getAttribute('data-macro'))
       const macrosEnabled = [...document.querySelectorAll('[data-macro]')].every(b => !b.disabled)
@@ -353,9 +360,15 @@ try {
       const respItems = document.querySelectorAll('.uart-drawer .uart-drawer-item').length
       document.querySelector('[data-action="toggle-responder"]')?.click()
 
-      // Insert a timeline mark
-      window.prompt = () => 'Test checkpoint'
+      // Insert a timeline mark via inline prompt modal
       document.querySelector('[data-action="add-mark"]')?.click()
+      const modalInput = document.querySelector('.uart-modal-input')
+      if (modalInput) {
+        setter.call(modalInput, 'Test checkpoint')
+        modalInput.dispatchEvent(new Event('input', { bubbles: true }))
+        document.querySelector('.uart-modal-actions .is-primary')?.click()
+      }
+      await new Promise((r) => setTimeout(r, 30))
       const markCount = document.querySelectorAll('.uart-mark-row').length
 
       // Switch to Plotter tab

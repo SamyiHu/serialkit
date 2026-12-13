@@ -78,24 +78,25 @@ jobs:
           [ "${{ matrix.os }}" = "windows-latest" ] && EXT=".exe"
           mkdir -p out
           cp "rust/target/${{ matrix.target }}/release/uartd$EXT" "out/uartd$EXT"
-          cat <<'EOF' > out/README.txt
-SerialKit Standalone Binary (Zero Dependencies — No Node.js / Rust / Python Needed)
-
-Quick Start:
-  - Windows: Double-click uartd.exe (automatically starts the Web Console and opens your browser).
-  - macOS / Linux: Run `./uartd` or `./uartd hub --open` in Terminal.
-  - Diagnostics:   Run `./uartd doctor` to list detected serial ports & check OS permissions.
-  - MCP Server:    Point your AI client to this binary with args `["stdio"]`.
-
-Troubleshooting:
-  - Windows: If no COM port appears, use a data USB cable and install CH340 / CP2102 / FTDI driver.
-  - Linux:   Run `sudo usermod -aG dialout $USER` then log out and back in.
-EOF
           node -e "
             const { createHash } = require('node:crypto');
             const fs = require('node:fs');
             const buf = fs.readFileSync('out/uartd$EXT');
             fs.writeFileSync('out/uartd$EXT.sha256', createHash('sha256').update(buf).digest('hex') + '  uartd$EXT\n');
+            fs.writeFileSync('out/README.txt', [
+              'SerialKit Standalone Binary (Zero Dependencies - No Node.js / Rust / Python Needed)',
+              '',
+              'Quick Start:',
+              '  - Windows: Double-click uartd.exe (automatically starts the Web Console and opens your browser).',
+              '  - macOS / Linux: Run ./uartd or ./uartd hub --open in Terminal.',
+              '  - Diagnostics:   Run ./uartd doctor to list detected serial ports & check OS permissions.',
+              '  - MCP Server:    Point your AI client to this binary with args [\"stdio\"].',
+              '',
+              'Troubleshooting:',
+              '  - Windows: If no COM port appears, use a data USB cable and install CH340 / CP2102 / FTDI driver.',
+              '  - Linux:   Run: sudo usermod -aG dialout \$USER  (then log out and back in).',
+              '',
+            ].join('\n'));
           "
           if [ "${{ matrix.archive }}" = "zip" ]; then
             (cd out && 7z a -tzip "../uartd-${{ matrix.platform }}.zip" .)

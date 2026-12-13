@@ -11,7 +11,7 @@
  * wrappers and by `npm install` (prebuild step).
  */
 import { existsSync, mkdirSync, chmodSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { spawnSync } from 'node:child_process'
@@ -88,7 +88,7 @@ function missingBinaryGuide(extra = '') {
 
 export function resolveUartd() {
   if (process.env.UARTD_BIN && existsSync(process.env.UARTD_BIN)) {
-    return process.env.UARTD_BIN
+    return resolve(process.env.UARTD_BIN)
   }
   const packaged = fromPlatformPackage()
   if (packaged) {
