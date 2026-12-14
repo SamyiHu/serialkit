@@ -212,6 +212,85 @@ pub fn open_in_browser(url: &str) {
     }
 }
 
+/// Resolve the discovery file (`~/.mcp-uart/hub.json`) unless disabled via
+/// `UART_HUB_FILE=none` or `UART_NO_HUB_FILE=1`.
+fn resolve_hub_file() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("UART_NO_HUB_FILE") {
+        let low = v.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "yes") {
+            return None;
+        }
+    }
+    if let Ok(val) = std::env::var("UART_HUB_FILE") {
+        let trimmed = val.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        return Some(PathBuf::from(trimmed));
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".mcp-uart").join("hub.json"))
+}
+
+/// RAII guard that advertises a running local Hub in `~/.mcp-uart/hub.json`
+/// and removes it on drop only if the file still belongs to this process PID.
+pub struct HubAdGuard {
+    path: Option<PathBuf>,
+    pid: u32,
+}
+
+impl HubAdGuard {
+    pub fn none() -> Self {
+        Self { path: None, pid: std::process::id() }
+    }
+
+    pub fn advertise(url: &str, port: u16, hub_kind: &str) -> Self {
+        let pid = std::process::id();
+        let Some(path) = resolve_hub_file() else {
+            return Self { path: None, pid };
+        };
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return Self { path: None, pid };
+            }
+        }
+        let payload = serde_json::json!({
+            "url": url,
+            "port": port,
+            "pid": pid,
+            "startedAt": now_iso(),
+            "hub": hub_kind,
+        });
+        let tmp = path.with_extension(format!("json.{pid}.tmp"));
+        if let Ok(body) = serde_json::to_string_pretty(&payload) {
+            if std::fs::write(&tmp, format!("{body}\n")).is_ok() {
+                // On Windows, rename fails if target exists; remove first or fallback to direct write.
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::write(&path, format!("{body}\n"));
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                return Self { path: Some(path), pid };
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Self { path: None, pid }
+    }
+}
+
+impl Drop for HubAdGuard {
+    fn drop(&mut self) {
+        let Some(ref path) = self.path else { return; };
+        let Ok(text) = std::fs::read_to_string(path) else { return; };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else { return; };
+        if parsed.get("pid").and_then(|v| v.as_u64()) == Some(self.pid as u64) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

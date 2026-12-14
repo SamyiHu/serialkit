@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-uart",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "private": true,
   "type": "module",
   "description": "Serial panel + DSH-native agent tools for DeepSeek Harness: one bundle owns the local Hub, the panel/orb/dock console, and three grouped UART tools (uart_serial / uart_orchestrator / uart_view).",

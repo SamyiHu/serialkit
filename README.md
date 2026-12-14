@@ -61,24 +61,31 @@ From source: `npm run build && npm run build:rust`.
 - **Linux**: Grant serial port access with `sudo usermod -aG dialout $USER`, then log out and back in.
 - **Diagnostics**: Run `serialkit doctor` (or `./uartd doctor`) to check detected ports and permissions.
 
-## Use it from an MCP client
+## Use it from an MCP client (any Harness + Live Web Console)
 
 Run `serialkit config` (or `serialkit config claude` / `cursor` / `vscode` / `windsurf`) to print ready-to-paste JSON, or use:
 
 ```json
 {
   "mcpServers": {
-    "serial": { "command": "npx", "args": ["-y", "serialkit"] }
+    "serial": {
+      "command": "npx",
+      "args": ["-y", "serialkit"],
+      "env": {
+        "UART_ORCHESTRATOR_PROFILES": "/optional/path/to/your/private-profiles"
+      }
+    }
   }
 }
 ```
 
-(If installed globally with `npm i -g serialkit`, `"command": "serialkit", "args": []` starts even faster.)
+- **Shared live Web Console automatically included**: when Claude Code, Cursor, Codex, Antigravity, Windsurf, or Cline starts `serialkit` MCP, `uartd stdio` automatically hosts the shared Web Console on `http://127.0.0.1:8787` (reported as `webConsole` in `uart_view` / `uart_serial status`). Open it in your browser anytime — or run `serialkit open` — to watch live frames, waveform curves, and smoke progress, or manually send/reset on the exact same serial port. Pass `--no-hub` (or `UART_NO_HUB=1`) for headless stdio-only mode.
+- If installed globally with `npm i -g serialkit`, `"command": "serialkit", "args": []` starts even faster.
 
 Web console without an MCP client:
 
 ```bash
-serialkit-hub --open          # opens http://127.0.0.1:8787
+serialkit open                # opens running MCP/Hub console, or starts one at http://127.0.0.1:8787
 ```
 
 ## Tools

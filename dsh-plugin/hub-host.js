@@ -40,6 +40,8 @@ export async function startHub(options = {}) {
   const port = String(options.port ?? 8787)
   const span = String(options.portSpan ?? 30)
   const env = buildUartdEnv(process.env)
+  // DSH owns ~/.mcp-uart/hub.json directly; tell uartd not to write a duplicate.
+  if (!env.UART_HUB_FILE) env.UART_HUB_FILE = 'none'
 
   const child = spawn(
     executable,

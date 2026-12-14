@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 use crate::orchestrator::{OrchestratorEvent, OrchestratorManager};
-use crate::model::SerialConfig;
+use crate::model::{ConnectionInfo, SerialConfig};
 use crate::serial::SerialManager;
 use crate::util::{json_error, now_iso};
 
@@ -162,7 +162,7 @@ impl HubState {
 
     /// Re-decode buffered Hub replay/history frames for `connection_id` after a
     /// live encoding switch so `/api/frames` and `/api/history` match the new encoding.
-    fn redecode_hub_buffers(&self, connection_id: &str, encoding: &str) {
+    pub fn redecode_hub_buffers(&self, connection_id: &str, encoding: &str) {
         for buf in [&self.frames, &self.history] {
             let mut guard = buf.lock().unwrap();
             for entry in guard.iter_mut() {
@@ -179,7 +179,7 @@ impl HubState {
 
     /// Broadcast an `event: orchestrator` block to every SSE client, matching the Node
     /// Hub's `broadcast("orchestrator", event, connectionId)`.
-    fn broadcast_orchestrator(&self, event: &OrchestratorEvent, connection_id: Option<&str>) {
+    pub fn broadcast_orchestrator(&self, event: &OrchestratorEvent, connection_id: Option<&str>) {
         let payload = match event {
             OrchestratorEvent::SmokeStart { profile, total } => json!({
                 "kind": "smoke-start", "profile": profile, "total": total
@@ -207,7 +207,7 @@ impl HubState {
         });
     }
 
-    fn broadcast_close(&self, connection_id: Option<&str>) {
+    pub fn broadcast_close(&self, connection_id: Option<&str>) {
         let block = format!(
             "event: close\ndata: {}\n\n",
             json!({ "connectionId": connection_id })
@@ -217,6 +217,102 @@ impl HubState {
             connection_id: connection_id.map(|s| s.to_string()),
             block,
         });
+    }
+
+    /// Open a serial connection (or reuse an already-open connection on the same
+    /// path) while keeping `active`, `owns_port`, monitors, orchestrator, and SSE
+    /// clients strictly synchronized across HTTP and MCP callers.
+    pub fn open_or_reuse_connection(
+        &self,
+        config: SerialConfig,
+        reconfig_body: &Value,
+        owns_port: bool,
+    ) -> Result<(String, ConnectionInfo, bool), String> {
+        let _op = self.conn_op_lock.lock().unwrap();
+        let existing = self.active.lock().unwrap().clone();
+        if let Some(ref cur_id) = existing {
+            if let Some(cur) = self.manager.info(cur_id) {
+                if cur.config.path == config.path && cur.status == "open" {
+                    let info = self.manager.reconfigure(cur_id, reconfig_body)?;
+                    if let Some(enc) = reconfig_body.get("encoding").and_then(|v| v.as_str()) {
+                        self.redecode_hub_buffers(cur_id, enc);
+                    }
+                    if owns_port {
+                        *self.owns_port.lock().unwrap() = true;
+                    }
+                    return Ok((cur_id.clone(), info, true));
+                }
+            }
+            self.monitors.stop_if_running(cur_id);
+            self.orchestrator.detach_connection(cur_id);
+            let _ = self.manager.close(cur_id);
+            *self.active.lock().unwrap() = None;
+            *self.owns_port.lock().unwrap() = false;
+            self.frames.lock().unwrap().clear();
+            self.broadcast_close(Some(cur_id));
+        }
+
+        let (id, info) = self.manager.open(config)?;
+        self.frames.lock().unwrap().clear();
+        *self.active.lock().unwrap() = Some(id.clone());
+        *self.owns_port.lock().unwrap() = owns_port;
+        Ok((id, info, false))
+    }
+
+    /// Close a connection cleanly and notify any attached browser SSE clients.
+    pub fn close_connection(&self, id: &str) -> Result<(), String> {
+        let _op = self.conn_op_lock.lock().unwrap();
+        self.monitors.stop_if_running(id);
+        self.orchestrator.detach_connection(id);
+        let res = self.manager.close(id);
+        let mut active = self.active.lock().unwrap();
+        if active.as_deref() == Some(id) {
+            active.take();
+            *self.owns_port.lock().unwrap() = false;
+            self.frames.lock().unwrap().clear();
+            self.broadcast_close(Some(id));
+        }
+        res
+    }
+
+    /// Adopt a connection opened externally (e.g. via Orchestrator) as the Hub's active session.
+    pub fn adopt_active_connection(&self, id: String, opened: bool) {
+        let mut active = self.active.lock().unwrap();
+        if active.as_deref() != Some(id.as_str()) {
+            *active = Some(id);
+            *self.owns_port.lock().unwrap() = opened;
+        }
+    }
+
+    /// Reconfigure an active connection and live-redecode buffered Hub frames when encoding changes.
+    pub fn reconfigure_connection(&self, id: &str, updates: &Value) -> Result<ConnectionInfo, String> {
+        let info = self.manager.reconfigure(id, updates)?;
+        if let Some(enc) = updates.get("encoding").and_then(|v| v.as_str()) {
+            self.redecode_hub_buffers(id, enc);
+        }
+        Ok(info)
+    }
+
+    /// Query the cross-reconnect Hub history archive (newest first).
+    pub fn query_history(
+        &self,
+        direction: &str,
+        hex: &str,
+        text: &str,
+        offset: usize,
+        limit: usize,
+    ) -> (usize, Vec<Value>) {
+        let hex_norm = hex.replace(' ', "").to_uppercase();
+        let history = self.history.lock().unwrap();
+        let filtered: Vec<&Value> = history
+            .iter()
+            .filter(|f| direction == "all" || f.get("direction").and_then(|v| v.as_str()) == Some(direction))
+            .filter(|f| hex_norm.is_empty() || f.get("raw").and_then(|v| v.as_str()).unwrap_or("").to_uppercase().contains(&hex_norm))
+            .filter(|f| text.is_empty() || f.get("data").and_then(|v| v.as_str()).unwrap_or("").contains(text))
+            .collect();
+        let total = filtered.len();
+        let page: Vec<Value> = filtered.iter().rev().skip(offset).take(limit).map(|v| (*v).clone()).collect();
+        (total, page)
     }
 }
 
@@ -267,7 +363,7 @@ impl Drop for WorkerGuard {
     }
 }
 
-pub fn serve(state: Arc<HubState>, addr: &str, open_browser: bool) -> std::io::Result<()> {
+pub fn bind(addr: &str) -> std::io::Result<Arc<Server>> {
     let server = Server::http(addr).map_err(|e| {
         // tiny_http boxes the error without raw_os_error; carry the text so the
         // launcher can detect WSAEADDRINUSE (10048) for port fallback.
@@ -278,6 +374,15 @@ pub fn serve(state: Arc<HubState>, addr: &str, open_browser: bool) -> std::io::R
             std::io::Error::new(std::io::ErrorKind::Other, message)
         }
     })?;
+    Ok(Arc::new(server))
+}
+
+pub fn serve_bound(
+    state: Arc<HubState>,
+    server: Arc<Server>,
+    addr: &str,
+    open_browser: bool,
+) -> std::io::Result<()> {
     let url = format!("http://{addr}");
     eprintln!("UART hub listening on {url}");
     // Machine-readable line for the DSH host plugin (same marker as dist/hub.js).
@@ -305,6 +410,12 @@ pub fn serve(state: Arc<HubState>, addr: &str, open_browser: bool) -> std::io::R
         });
     }
     Ok(())
+}
+
+#[allow(dead_code)]
+pub fn serve(state: Arc<HubState>, addr: &str, open_browser: bool) -> std::io::Result<()> {
+    let server = bind(addr)?;
+    serve_bound(state, server, addr, open_browser)
 }
 
 /// Summary of the Hub's active connection, matching Node's `activeSummary()`.
@@ -570,16 +681,8 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
             let offset = params.get("offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
             let direction = params.get("direction").cloned().unwrap_or_else(|| "all".into());
             let text = params.get("text").cloned().unwrap_or_default();
-            let hex = params.get("hex").cloned().unwrap_or_default().replace(' ', "").to_uppercase();
-            let history = state.history.lock().unwrap();
-            let filtered: Vec<&Value> = history
-                .iter()
-                .filter(|f| direction == "all" || f.get("direction").and_then(|v| v.as_str()) == Some(direction.as_str()))
-                .filter(|f| hex.is_empty() || f.get("raw").and_then(|v| v.as_str()).unwrap_or("").to_uppercase().contains(&hex))
-                .filter(|f| text.is_empty() || f.get("data").and_then(|v| v.as_str()).unwrap_or("").contains(&text))
-                .collect();
-            let total = filtered.len();
-            let page: Vec<Value> = filtered.iter().rev().skip(offset).take(limit).map(|v| (*v).clone()).collect();
+            let hex = params.get("hex").cloned().unwrap_or_default();
+            let (total, page) = state.query_history(&direction, &hex, &text, offset, limit);
             respond_json(request, 200, json!({ "ok": true, "total": total, "offset": offset, "limit": limit, "frames": page }))
         }
         (Method::Post, "/api/connect") => {
@@ -590,40 +693,6 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
             let path = body.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if path.is_empty() {
                 return respond_json(request, 400, json_error("path is required"));
-            }
-
-            let _op = state.conn_op_lock.lock().unwrap();
-
-            // Hand-over: reuse an already-open session on the same path instead of
-            // closing and reopening (which can fail transiently on Windows COM handles).
-            let existing = state.active.lock().unwrap().clone();
-            if let Some(ref cur_id) = existing {
-                if let Some(cur) = state.manager.info(cur_id) {
-                    if cur.config.path == path && cur.status == "open" {
-                        if let Err(err) = state.manager.reconfigure(cur_id, &body) {
-                            return respond_json(request, classify_error(&err), json_error(err));
-                        }
-                        if let Some(enc) = body.get("encoding").and_then(|v| v.as_str()) {
-                            state.redecode_hub_buffers(cur_id, enc);
-                        }
-                        *state.owns_port.lock().unwrap() = true;
-                        let info = state.manager.info(cur_id);
-                        return respond_json(request, 200, json!({
-                            "ok": true,
-                            "connectionId": cur_id,
-                            "reused": true,
-                            "info": info,
-                        }));
-                    }
-                }
-                // Single-connection policy: clean up monitor/orchestrator and close previous connection.
-                state.monitors.stop_if_running(cur_id);
-                state.orchestrator.detach_connection(cur_id);
-                let _ = state.manager.close(cur_id);
-                *state.active.lock().unwrap() = None;
-                *state.owns_port.lock().unwrap() = false;
-                state.frames.lock().unwrap().clear();
-                state.broadcast_close(Some(cur_id));
             }
 
             let mut config = SerialConfig::default();
@@ -665,12 +734,12 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
                 config.rts = v;
             }
 
-            match state.manager.open(config) {
-                Ok((id, info)) => {
-                    *state.active.lock().unwrap() = Some(id.clone());
-                    *state.owns_port.lock().unwrap() = true;
-                    respond_json(request, 200, json!({ "ok": true, "connectionId": id, "info": info }))
-                }
+            match state.open_or_reuse_connection(config, &body, true) {
+                Ok((id, info, reused)) => respond_json(
+                    request,
+                    200,
+                    json!({ "ok": true, "connectionId": id, "reused": reused, "info": info }),
+                ),
                 Err(err) => respond_json(request, classify_error(&err), json_error(err)),
             }
         }
@@ -799,13 +868,8 @@ fn handle(state: Arc<HubState>, mut request: tiny_http::Request) -> std::io::Res
             let Some(id) = active else {
                 return respond_json(request, 409, json_error("Not connected"));
             };
-            match state.manager.reconfigure(&id, &body) {
-                Ok(info) => {
-                    if let Some(enc) = body.get("encoding").and_then(|v| v.as_str()) {
-                        state.redecode_hub_buffers(&id, enc);
-                    }
-                    respond_json(request, 200, json!({ "ok": true, "info": info }))
-                }
+            match state.reconfigure_connection(&id, &body) {
+                Ok(info) => respond_json(request, 200, json!({ "ok": true, "info": info })),
                 Err(err) => respond_json(request, classify_error(&err), json_error(err)),
             }
         }

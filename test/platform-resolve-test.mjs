@@ -188,6 +188,93 @@ await runAsyncCheck('bin/mcp-uart-hub.mjs works when launched from outside the p
   }
 })
 
+await runAsyncCheck('uartd stdio automatically hosts a shared embedded Web Console Hub and shuts down cleanly on EOF', async () => {
+  const bin = resolveUartd()
+  const env = { ...process.env, UART_HUB_FILE: 'none' }
+  const child = spawn(bin, ['stdio', '--port', '19950', '--port-span', '10'], {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  const lines = []
+  let buf = ''
+  child.stdout.on('data', (chunk) => {
+    buf += String(chunk)
+    let nl
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim()
+      buf = buf.slice(nl + 1)
+      if (line) lines.push(JSON.parse(line))
+    }
+  })
+  const waitMsg = async (id, timeoutMs = 5000) => {
+    const start = Date.now()
+    while (Date.now() - start < timeoutMs) {
+      const hit = lines.find((m) => m.id === id)
+      if (hit) return hit
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    throw new Error(`timed out waiting for MCP id=${id}`)
+  }
+  try {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n')
+    const initRes = await waitMsg(1)
+    assert(initRes.result?.serverInfo?.name === 'uartd', `unexpected init: ${JSON.stringify(initRes)}`)
+
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'uart_view', arguments: { action: 'panel' } } }) + '\n')
+    const panelRes = await waitMsg(2)
+    const text = panelRes.result?.content?.[0]?.text ?? ''
+    const match = text.match(/webConsole:\s*(http:\/\/127\.0\.0\.1:\d+)/)
+    assert(match, `MCP panel must report embedded webConsole URL; got: ${text}`)
+    const url = match[1]
+
+    const htmlRes = await fetch(`${url}/`)
+    assert(htmlRes.status === 200 && (await htmlRes.text()).includes('SerialKit'), 'shared MCP Web Console must serve SerialKit UI')
+    const healthRes = await (await fetch(`${url}/api/health`)).json()
+    assert(healthRes.ok === true && healthRes.pid === child.pid, `shared Hub health PID mismatch: ${JSON.stringify(healthRes)} vs ${child.pid}`)
+
+    // Closing stdin must gracefully unblock the embedded Hub and exit with code 0.
+    child.stdin.end()
+    const code = await new Promise((resolveExit, rejectExit) => {
+      const t = setTimeout(() => rejectExit(new Error('uartd stdio did not exit after stdin EOF')), 5000)
+      child.once('exit', (c) => { clearTimeout(t); resolveExit(c) })
+    })
+    assert(code === 0, `expected clean exit 0 on stdin EOF, got ${code}`)
+  } finally {
+    if (child.exitCode === null) child.kill('SIGTERM')
+  }
+})
+
+await runAsyncCheck('uartd stdio --no-hub runs pure headless MCP without binding a Web Console port', async () => {
+  const bin = resolveUartd()
+  const child = spawn(bin, ['stdio', '--no-hub'], {
+    env: { ...process.env, UART_HUB_FILE: 'none' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  })
+  const lines = []
+  let buf = ''
+  child.stdout.on('data', (chunk) => {
+    buf += String(chunk)
+    let nl
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim()
+      buf = buf.slice(nl + 1)
+      if (line) lines.push(JSON.parse(line))
+    }
+  })
+  try {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'uart_view', arguments: { action: 'panel' } } }) + '\n')
+    const start = Date.now()
+    while (lines.length === 0 && Date.now() - start < 4000) await new Promise((r) => setTimeout(r, 25))
+    const text = lines[0]?.result?.content?.[0]?.text ?? ''
+    assert(text.includes('connections:'), `unexpected headless panel output: ${text}`)
+    assert(!text.includes('webConsole:'), `--no-hub must not report webConsole: ${text}`)
+    child.stdin.end()
+    await new Promise((r) => child.once('exit', r))
+  } finally {
+    if (child.exitCode === null) child.kill('SIGTERM')
+  }
+})
+
 check('pure-Node POSIX tar extractor extracts package/uartd cleanly', () => {
   const payload = Buffer.from('FAKE-UARTD-BINARY-DATA')
   const header = Buffer.alloc(512, 0)

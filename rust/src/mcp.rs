@@ -14,19 +14,15 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use crate::orchestrator::{OrchestratorEvent, OrchestratorManager};
+use crate::hub::HubState;
+use crate::orchestrator::OrchestratorEvent;
 use crate::model::SerialConfig;
-use crate::serial::SerialManager;
 
-use crate::monitor::MonitorRegistry;
-
-pub fn serve(manager: Arc<SerialManager>) -> std::io::Result<()> {
-    // MCP stdio has its own serial stack (and its own Orchestrator sessions) — it is a
-    // separate process from the Hub. Resolve profiles dynamically so prebuilt npm
-    // binaries locate shipped profiles without relying on compile-time paths.
-    let profiles_dir = crate::util::resolve_profiles_dir();
-    let orchestrator = OrchestratorManager::new(manager.clone(), &profiles_dir);
-    let monitors = MonitorRegistry::new();
+pub fn serve(state: Arc<HubState>, hub_url: Option<String>) -> std::io::Result<()> {
+    // MCP stdio shares the exact same `HubState` (SerialManager, OrchestratorManager,
+    // MonitorRegistry, active connection, cross-reconnect history, and live SSE
+    // broadcast) with the embedded local Web Console Hub so any MCP Harness and a
+    // browser tab stay 100% in sync on one serial session.
     let orch_owned_ports: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -75,7 +71,7 @@ pub fn serve(manager: Arc<SerialManager>) -> std::io::Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                match call_tool(&manager, &orchestrator, &monitors, &orch_owned_ports, name, &args) {
+                match call_tool(&state, hub_url.as_deref(), &orch_owned_ports, name, &args) {
                     Ok(text) => Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -101,8 +97,8 @@ pub fn serve(manager: Arc<SerialManager>) -> std::io::Result<()> {
         }
     }
     // Graceful cleanup when the MCP client closes stdin.
-    monitors.stop_all();
-    manager.close_all();
+    state.monitors.stop_all();
+    state.manager.close_all();
     Ok(())
 }
 
@@ -232,31 +228,36 @@ fn tool_schemas() -> Vec<Value> {
 }
 
 fn call_tool(
-    manager: &Arc<SerialManager>,
-    orchestrator: &Arc<OrchestratorManager>,
-    monitors: &Arc<MonitorRegistry>,
+    state: &Arc<HubState>,
+    hub_url: Option<&str>,
     orch_owned_ports: &Mutex<HashSet<String>>,
     name: &str,
     args: &Value,
 ) -> Result<String, String> {
     match name {
-        "uart_serial" => call_serial(manager, orchestrator, monitors, args),
-        "uart_orchestrator" => call_orchestrator(manager, orchestrator, orch_owned_ports, args),
-        "uart_view" => call_view(manager, orchestrator, monitors, args),
+        "uart_serial" => call_serial(state, hub_url, args),
+        "uart_orchestrator" => call_orchestrator(state, orch_owned_ports, args),
+        "uart_view" => call_view(state, hub_url, args),
         // Accept the old flat names too, so any stale caller keeps working.
-        "serial_list_ports" => call_serial(manager, orchestrator, monitors, &json!({"action":"list_ports"})),
-        "serial_open" => call_serial(manager, orchestrator, monitors, &json!({"action":"open","path":args.get("path").cloned().unwrap_or(Value::Null),"baudRate":args.get("baudRate").cloned().unwrap_or(Value::Null)})),
-        "serial_write" => call_serial(manager, orchestrator, monitors, &json!({"action":"write","data":args.get("data").cloned().unwrap_or(Value::Null),"encoding":args.get("encoding").cloned().unwrap_or(Value::Null)})),
-        "serial_read" => call_serial(manager, orchestrator, monitors, &json!({"action":"read","count":args.get("count").cloned().unwrap_or(Value::Null)})),
-        "serial_status" => call_serial(manager, orchestrator, monitors, &json!({"action":"status"})),
-        "serial_close" => call_serial(manager, orchestrator, monitors, &json!({"action":"close"})),
-        "serial_set_signals" => call_serial(manager, orchestrator, monitors, &json!({"action":"set_signals","dtr":args.get("dtr").cloned().unwrap_or(Value::Null),"rts":args.get("rts").cloned().unwrap_or(Value::Null),"break":args.get("break").cloned().unwrap_or(Value::Null)})),
+        "serial_list_ports" => call_serial(state, hub_url, &json!({"action":"list_ports"})),
+        "serial_open" => call_serial(state, hub_url, &json!({"action":"open","path":args.get("path").cloned().unwrap_or(Value::Null),"baudRate":args.get("baudRate").cloned().unwrap_or(Value::Null)})),
+        "serial_write" => call_serial(state, hub_url, &json!({"action":"write","data":args.get("data").cloned().unwrap_or(Value::Null),"encoding":args.get("encoding").cloned().unwrap_or(Value::Null)})),
+        "serial_read" => call_serial(state, hub_url, &json!({"action":"read","count":args.get("count").cloned().unwrap_or(Value::Null)})),
+        "serial_status" => call_serial(state, hub_url, &json!({"action":"status"})),
+        "serial_close" => call_serial(state, hub_url, &json!({"action":"close"})),
+        "serial_set_signals" => call_serial(state, hub_url, &json!({"action":"set_signals","dtr":args.get("dtr").cloned().unwrap_or(Value::Null),"rts":args.get("rts").cloned().unwrap_or(Value::Null),"break":args.get("break").cloned().unwrap_or(Value::Null)})),
         other => Err(format!("Unknown tool: {other}")),
     }
 }
 
-fn active_id(manager: &Arc<SerialManager>) -> Result<String, String> {
-    manager
+fn active_id(state: &Arc<HubState>) -> Result<String, String> {
+    if let Some(id) = state.active.lock().unwrap().clone() {
+        if state.manager.is_open(&id) {
+            return Ok(id);
+        }
+    }
+    state
+        .manager
         .list_connections()
         .into_iter()
         .find(|c| c.status == "open")
@@ -264,19 +265,20 @@ fn active_id(manager: &Arc<SerialManager>) -> Result<String, String> {
         .ok_or_else(|| "Not connected".into())
 }
 
-fn resolve_conn_id(manager: &Arc<SerialManager>, args: &Value) -> Result<String, String> {
+fn resolve_conn_id(state: &Arc<HubState>, args: &Value) -> Result<String, String> {
     match args.get("connectionId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         Some(s) => Ok(s.to_string()),
-        None => active_id(manager),
+        None => active_id(state),
     }
 }
 
 fn call_serial(
-    manager: &Arc<SerialManager>,
-    orchestrator: &Arc<OrchestratorManager>,
-    monitors: &Arc<MonitorRegistry>,
+    state: &Arc<HubState>,
+    hub_url: Option<&str>,
     args: &Value,
 ) -> Result<String, String> {
+    let manager = &state.manager;
+    let monitors = &state.monitors;
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     match action {
         "list_ports" => {
@@ -306,18 +308,25 @@ fn call_serial(
             if let Some(v) = args.get("bufferSize").and_then(|v| v.as_u64()) { config.buffer_size = (v as usize).clamp(1, 50_000); }
             if let Some(v) = args.get("dtr").and_then(|v| v.as_bool()) { config.dtr = v; }
             if let Some(v) = args.get("rts").and_then(|v| v.as_bool()) { config.rts = v; }
-            let (id, info) = manager.open(config)?;
-            Ok(format!("opened {id} on {} @ {}", info.config.path, info.config.baud_rate))
+            let (id, info, reused) = state.open_or_reuse_connection(config, args, true)?;
+            let mut msg = format!(
+                "{} {id} on {} @ {}",
+                if reused { "reused" } else { "opened" },
+                info.config.path,
+                info.config.baud_rate
+            );
+            if let Some(url) = hub_url {
+                msg.push_str(&format!("\nwebConsole: {url}"));
+            }
+            Ok(msg)
         }
         "close" => {
-            let id = resolve_conn_id(manager, args)?;
-            monitors.stop_if_running(&id);
-            orchestrator.detach_connection(&id);
-            manager.close(&id)?;
+            let id = resolve_conn_id(state, args)?;
+            state.close_connection(&id)?;
             Ok(format!("closed {id}"))
         }
         "write" => {
-            let id = resolve_conn_id(manager, args)?;
+            let id = resolve_conn_id(state, args)?;
             let data = args.get("data").and_then(|v| v.as_str()).unwrap_or("");
             if data.is_empty() { return Err("data is required".into()); }
             let encoding = args.get("encoding").and_then(|v| v.as_str());
@@ -325,7 +334,7 @@ fn call_serial(
             Ok(format!("wrote {written} bytes  HEX: {raw}"))
         }
         "read" => {
-            let id = resolve_conn_id(manager, args)?;
+            let id = resolve_conn_id(state, args)?;
             let count = args.get("count").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(50).min(500);
             let mut messages = manager.messages(&id, Some(count));
             if let Some(dir) = args.get("direction").and_then(|v| v.as_str()) {
@@ -338,7 +347,7 @@ fn call_serial(
             Ok(messages.iter().map(frame_line).collect::<Vec<_>>().join("\n"))
         }
         "capture" => {
-            let id = resolve_conn_id(manager, args)?;
+            let id = resolve_conn_id(state, args)?;
             let mut params = json!({});
             if let Some(v) = args.get("timeoutMs") { params["timeoutMs"] = v.clone(); }
             if let Some(v) = args.get("silenceMs") { params["silenceMs"] = v.clone(); }
@@ -352,7 +361,7 @@ fn call_serial(
             Ok(format_capture(&result))
         }
         "timeline" => {
-            let id = resolve_conn_id(manager, args)?;
+            let id = resolve_conn_id(state, args)?;
             let mut params = json!({});
             for key in ["steps", "timeoutMs", "tailMs", "includeTx"] {
                 if let Some(v) = args.get(key) { params[key] = v.clone(); }
@@ -361,7 +370,7 @@ fn call_serial(
             Ok(format_timeline(&result))
         }
         "extract" => {
-            let id = resolve_conn_id(manager, args)?;
+            let id = resolve_conn_id(state, args)?;
             let path = args.get("path_spec")
                 .or_else(|| args.get("pathSpec"))
                 .or_else(|| args.get("path"))
@@ -378,7 +387,7 @@ fn call_serial(
             Ok(format!("{path} = {value}"))
         }
         "wait" | "wait_frame" => {
-            let id = resolve_conn_id(manager, args)?;
+            let id = resolve_conn_id(state, args)?;
             let timeout = args.get("timeout")
                 .or_else(|| args.get("timeoutMs"))
                 .and_then(|v| v.as_u64())
@@ -406,12 +415,12 @@ fn call_serial(
             Ok(format_capture(&result))
         }
         "start_monitor" => {
-            let id = resolve_conn_id(manager, args)?;
+            let id = resolve_conn_id(state, args)?;
             let path = monitors.start(manager, &id, args.get("logPath").and_then(|v| v.as_str()))?;
             Ok(format!("Monitor log: {path}\nStop with action=stop_monitor."))
         }
         "stop_monitor" => {
-            let id = resolve_conn_id(manager, args)?;
+            let id = resolve_conn_id(state, args)?;
             let info = monitors.stop(&id)?;
             Ok(format!(
                 "Monitor stopped: {} ({} messages, {}ms)",
@@ -429,26 +438,31 @@ fn call_serial(
             Ok(protos.iter().map(|p| format!("  {:<14} — {}", p["name"].as_str().unwrap_or(""), p["description"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n"))
         }
         "reconfigure" | "configure" => {
-            let id = resolve_conn_id(manager, args)?;
+            let id = resolve_conn_id(state, args)?;
             let mut updates = json!({});
             for key in ["encoding", "protocol", "baudRate", "delimiter", "frameStart", "frameEnd"] {
                 if let Some(v) = args.get(key) { updates[key] = v.clone(); }
             }
-            manager.reconfigure(&id, &updates)?;
+            state.reconfigure_connection(&id, &updates)?;
             Ok(format!("reconfigured: {updates}"))
         }
         "status" => {
             let connections = manager.list_connections();
-            let active = connections.iter().find(|c| c.status == "open");
+            let active_conn_id = state.active.lock().unwrap().clone();
+            let active = active_conn_id
+                .as_ref()
+                .and_then(|id| connections.iter().find(|c| &c.id == id && c.status == "open"))
+                .or_else(|| connections.iter().find(|c| c.status == "open"));
             let mut lines = vec![
                 format!("connections: {}", connections.len()),
                 match active { Some(c) => format!("active: {} @ {} ({})", c.config.path, c.config.baud_rate, c.config.encoding), None => "active: (none)".into() },
             ];
             if let Some(c) = active { lines.push(format!("frames: {}", c.message_count)); }
+            if let Some(url) = hub_url { lines.push(format!("webConsole: {url}")); }
             Ok(lines.join("\n"))
         }
         "set_signals" => {
-            let id = resolve_conn_id(manager, args)?;
+            let id = resolve_conn_id(state, args)?;
             manager.set_signals(&id,
                 args.get("break").and_then(|v| v.as_bool()),
                 args.get("dtr").and_then(|v| v.as_bool()),
@@ -518,12 +532,27 @@ fn format_capture(result: &Value) -> String {
     format!("captured {count} frame(s), {bytes}B in {elapsed}ms (reason={reason})\n{lines}")
 }
 
+fn history_value_line(v: &Value) -> String {
+    let ts = v.get("timestamp").and_then(|x| x.as_str()).unwrap_or("");
+    let time = ts.get(11..23).unwrap_or(ts);
+    let dir = match v.get("direction").and_then(|x| x.as_str()) {
+        Some("tx") => "TX",
+        _ => "RX",
+    };
+    let body = if dir == "TX" {
+        v.get("raw").and_then(|x| x.as_str()).unwrap_or("")
+    } else {
+        v.get("data").and_then(|x| x.as_str()).unwrap_or("")
+    };
+    format!("{time} {dir}  {body}")
+}
+
 fn call_view(
-    manager: &Arc<SerialManager>,
-    orchestrator: &Arc<OrchestratorManager>,
-    monitors: &Arc<MonitorRegistry>,
+    state: &Arc<HubState>,
+    hub_url: Option<&str>,
     args: &Value,
 ) -> Result<String, String> {
+    let manager = &state.manager;
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     match action {
         "ports" => {
@@ -531,9 +560,9 @@ fn call_view(
             if ports.is_empty() { return Ok("No serial ports found.".into()); }
             Ok(ports.iter().map(|p| serde_json::to_string(p).unwrap_or_default()).collect::<Vec<_>>().join("\n"))
         }
-        "panel" => call_serial(manager, orchestrator, monitors, &json!({"action":"status"})),
+        "panel" => call_serial(state, hub_url, &json!({"action":"status"})),
         "frames" => {
-            let id = resolve_conn_id(manager, args)?;
+            let id = resolve_conn_id(state, args)?;
             let count = args.get("limit").or_else(|| args.get("count")).and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(50).min(500);
             let mut messages = manager.messages(&id, Some(count));
             if let Some(dir) = args.get("direction").and_then(|v| v.as_str()) {
@@ -546,27 +575,19 @@ fn call_view(
             Ok(messages.iter().map(frame_line).collect::<Vec<_>>().join("\n"))
         }
         "history" => {
-            // The Hub owns the cross-reconnect archive; MCP stdio has its own
-            // SerialManager, so filter its live buffer by direction/text/hex/offset/limit.
-            let id = resolve_conn_id(manager, args)?;
+            // Query the shared Hub cross-reconnect archive (survives reconnects
+            // and includes frames from both MCP calls and the browser Web Console).
             let limit = args.get("limit").or_else(|| args.get("count")).and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(50).min(500);
             let offset = args.get("offset").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(0);
             let direction = args.get("direction").and_then(|v| v.as_str()).unwrap_or("all");
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let hex = args.get("hex").and_then(|v| v.as_str()).unwrap_or("").replace(' ', "").to_ascii_uppercase();
-            let messages = manager.messages(&id, None);
-            let filtered: Vec<_> = messages
-                .into_iter()
-                .filter(|m| direction == "all" || (direction == "tx" && m.direction == crate::model::Direction::Tx) || (direction == "rx" && m.direction == crate::model::Direction::Rx))
-                .filter(|m| hex.is_empty() || m.raw.to_ascii_uppercase().contains(&hex))
-                .filter(|m| text.is_empty() || m.data.contains(text))
-                .collect();
-            let page: Vec<_> = filtered.into_iter().rev().skip(offset).take(limit).collect();
+            let hex = args.get("hex").and_then(|v| v.as_str()).unwrap_or("");
+            let (_total, page) = state.query_history(direction, hex, text, offset, limit);
             if page.is_empty() { return Ok("No frames matched.".into()); }
-            Ok(page.iter().map(frame_line).collect::<Vec<_>>().join("\n"))
+            Ok(page.iter().map(history_value_line).collect::<Vec<_>>().join("\n"))
         }
         "visualize" => {
-            let id = resolve_conn_id(manager, args).unwrap_or_default();
+            let id = resolve_conn_id(state, args).unwrap_or_default();
             let count = args.get("count").or_else(|| args.get("limit"))
                 .and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or(200).min(2000);
             let mut messages = if id.is_empty() { Vec::new() } else { manager.messages(&id, Some(count)) };
@@ -607,11 +628,12 @@ fn call_view(
 }
 
 fn call_orchestrator(
-    manager: &Arc<SerialManager>,
-    orchestrator: &Arc<OrchestratorManager>,
+    state: &Arc<HubState>,
     orch_owned_ports: &Mutex<HashSet<String>>,
     args: &Value,
 ) -> Result<String, String> {
+    let manager = &state.manager;
+    let orchestrator = &state.orchestrator;
     let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
     match action {
         "list" => {
@@ -628,8 +650,6 @@ fn call_orchestrator(
             let profile = args.get("profile").and_then(|v| v.as_str()).ok_or("profile is required")?;
             let path = args.get("path").and_then(|v| v.as_str());
             let baud = args.get("baudRate").and_then(|v| v.as_u64()).map(|v| v as u32);
-            // Attach to explicit connectionId or existing open port when no explicit path is requested
-            // (or when the requested path matches an already-open port).
             let explicit_conn = args.get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string());
             let attach_conn = if explicit_conn.is_some() {
                 explicit_conn
@@ -640,11 +660,14 @@ fn call_orchestrator(
                     .find(|c| c.status == "open" && c.config.path == req_path)
                     .map(|c| c.id)
             } else {
-                active_id(manager).ok()
+                active_id(state).ok()
             };
             let (id, opened) = orchestrator.connect(profile, path, baud, attach_conn)?;
             if opened {
                 orch_owned_ports.lock().unwrap().insert(id.clone());
+                state.adopt_active_connection(id.clone(), true);
+            } else {
+                state.adopt_active_connection(id.clone(), false);
             }
             Ok(format!("Orchestrator {profile} connected to {id}{}", if opened { " (port opened)" } else { " (attached)" }))
         }
@@ -653,7 +676,21 @@ fn call_orchestrator(
                 .or_else(|| orchestrator.status(None).get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string()));
             let owned = id.as_deref().map(|cid| orch_owned_ports.lock().unwrap().remove(cid)).unwrap_or(false);
             let close_port = args.get("closePort").and_then(|v| v.as_bool()).unwrap_or(owned);
-            orchestrator.disconnect(id, close_port)?;
+            if close_port {
+                if let Some(ref cid) = id {
+                    state.monitors.stop_if_running(cid);
+                }
+            }
+            orchestrator.disconnect(id.clone(), close_port)?;
+            if close_port {
+                let mut active = state.active.lock().unwrap();
+                if active.as_deref() == id.as_deref() {
+                    active.take();
+                    *state.owns_port.lock().unwrap() = false;
+                    state.frames.lock().unwrap().clear();
+                    state.broadcast_close(id.as_deref());
+                }
+            }
             Ok(if close_port { "Orchestrator session and port closed".into() } else { "Orchestrator session closed".into() })
         }
         "status" => {
@@ -701,7 +738,9 @@ fn call_orchestrator(
         "smoke" => {
             let id = orchestrator.status(None).get("connectionId").and_then(|v| v.as_str()).map(|s| s.to_string());
             let low = args.get("includeLowPower").and_then(|v| v.as_bool()).unwrap_or(false);
-            let result = orchestrator.run_smoke(id, low, &|_event: OrchestratorEvent| {})?;
+            let broadcast_conn = id.clone();
+            let emit = |event: OrchestratorEvent| state.broadcast_orchestrator(&event, broadcast_conn.as_deref());
+            let result = orchestrator.run_smoke(id, low, &emit)?;
             let steps = result.get("steps").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             let head = format!("PASS {} · FAIL {} · REPORT {} ({}ms)",
                 result.get("passed").and_then(|v| v.as_u64()).unwrap_or(0),

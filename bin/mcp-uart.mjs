@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 /**
  * SerialKit CLI & MCP entry:
- *   serialkit                 Start MCP server over stdio (used by AI clients)
- *   serialkit hub [--open]    Start the Web Console (HTTP/SSE Hub)
+ *   serialkit                 Start MCP server over stdio + shared Web Console Hub
+ *   serialkit open            Open the active Web Console (or start one if none is running)
+ *   serialkit hub [--open]    Start a standalone Web Console (HTTP/SSE Hub)
  *   serialkit doctor          Check Node, daemon binary, serial ports, permissions
  *   serialkit config [client] Print ready-to-paste MCP client configuration
  *   serialkit --help          Show usage
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildUartdEnv, ensureUartd, RELEASE_URL } from '../scripts/ensure-uartd.mjs'
@@ -28,12 +30,18 @@ function printHelp() {
   console.log(`SerialKit v${version} — Serial console, Web Hub & MCP server for AI agents
 
 Usage:
-  serialkit                 Start MCP server over stdin/stdout (for AI clients)
-  serialkit hub [options]   Start the Web Console (e.g. serialkit hub --open --port 8787)
+  serialkit [stdio options] Start MCP server over stdin/stdout (automatically hosts a shared Web Console on :8787)
+  serialkit open            Open the currently running Web Console (e.g. from Claude/Cursor/Codex/DSH), or start one
+  serialkit hub [options]   Start a standalone Web Console (e.g. serialkit hub --open --port 8787)
   serialkit doctor          Check Node.js, uartd binary, serial ports & OS permissions
   serialkit config [client] Print copy-paste MCP JSON config (claude|cursor|vscode|windsurf|dsh)
   serialkit --version       Show version
   serialkit --help          Show this help
+
+Stdio / MCP options:
+  --no-hub                  Disable the embedded Web Console Hub (or set UART_NO_HUB=1)
+  --port <port>             Preferred Web Console port (default: 8787)
+  --open                    Automatically open the Web Console in your default browser
 
 Zero-install quick start:
   npx -y serialkit hub --open
@@ -41,6 +49,57 @@ Zero-install quick start:
 No Node.js? Download a standalone single-file binary (double-click to open Web Console):
   ${RELEASE_URL}
 `)
+}
+
+function openBrowserUrl(url) {
+  if (!/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(url)) return
+  if (process.platform === 'win32') {
+    spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', detached: true }).unref()
+  } else if (process.platform === 'darwin') {
+    spawn('open', [url], { stdio: 'ignore', detached: true }).unref()
+  } else {
+    spawn('xdg-open', [url], { stdio: 'ignore', detached: true }).unref()
+  }
+}
+
+async function probeHubHealth(url) {
+  try {
+    const res = await fetch(`${url.replace(/\/+$/, '')}/api/health`, { signal: AbortSignal.timeout(400) })
+    if (!res.ok) return null
+    const data = await res.json()
+    return data?.ok === true ? { url: url.replace(/\/+$/, ''), startedAt: data.startedAt ?? '', pid: data.pid ?? 0 } : null
+  } catch {
+    return null
+  }
+}
+
+async function discoverActiveHub() {
+  const hubFile = process.env.UART_HUB_FILE || join(homedir(), '.mcp-uart', 'hub.json')
+  try {
+    const parsed = JSON.parse(readFileSync(hubFile, 'utf8'))
+    if (typeof parsed?.url === 'string') {
+      const hit = await probeHubHealth(parsed.url)
+      if (hit) return hit.url
+    }
+  } catch { /* fall through to port scan */ }
+
+  const checks = await Promise.all(
+    Array.from({ length: 31 }, (_, i) => probeHubHealth(`http://127.0.0.1:${8787 + i}`)),
+  )
+  const live = checks.filter(Boolean)
+  if (live.length === 0) return null
+  live.sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt)) || b.pid - a.pid)
+  return live[0].url
+}
+
+async function runOpen(extraArgs) {
+  const activeUrl = await discoverActiveHub()
+  if (activeUrl) {
+    console.log(`SerialKit Web Console is already running: ${activeUrl}`)
+    openBrowserUrl(activeUrl)
+    return
+  }
+  await spawnDaemon(['hub', '--open', ...extraArgs])
 }
 
 async function runDoctor() {
@@ -130,6 +189,8 @@ function printConfig(clientArg) {
   }
   console.log(JSON.stringify(mcpSnippet, null, 2))
   console.log('')
+  console.log('Tip: MCP automatically hosts a shared Web Console at http://127.0.0.1:8787 — open it anytime with `serialkit open` (or pass `--no-hub` for headless MCP).')
+  console.log('Tip: Mount your private workflows/profiles directory via env `UART_ORCHESTRATOR_PROFILES=/path/to/profiles`.')
   console.log('Tip: If you already ran `npm install -g serialkit`, you can replace command/args with:')
   console.log('  "command": "serialkit", "args": []')
   console.log('Tip: No Node.js? Download standalone uartd from GitHub Releases and use:')
@@ -183,15 +244,18 @@ if (cmd === 'config' || cmd === 'setup' || cmd === 'init') {
 }
 if (cmd === 'hub') {
   await spawnDaemon(['hub', ...args.slice(1)])
-} else if (!cmd || cmd === 'stdio') {
+} else if (cmd === 'open' || cmd === 'ui') {
+  await runOpen(args.slice(1))
+} else if (!cmd || cmd === 'stdio' || cmd.startsWith('-')) {
+  const stdioArgs = cmd === 'stdio' ? args.slice(1) : args
   if (!cmd && process.stdin.isTTY) {
     console.error(
       'SerialKit MCP server (stdio) is waiting for JSON-RPC messages from an AI client.\n'
-      + 'Tip: To open the browser Web Console instead, press Ctrl+C and run: serialkit hub --open\n'
+      + 'Tip: To open the browser Web Console instead, press Ctrl+C and run: serialkit open\n'
       + '     Run "serialkit --help" for all commands or "serialkit doctor" to check ports.',
     )
   }
-  await spawnDaemon(['stdio'])
+  await spawnDaemon(['stdio', ...stdioArgs])
 } else {
   console.error(`Unknown command: ${cmd}\nRun "serialkit --help" for usage.`)
   process.exit(2)

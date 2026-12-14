@@ -61,24 +61,31 @@ dsh plugin --profile desktop add serialkit
 - **Linux**：普通用户需加入串口组：`sudo usermod -aG dialout $USER`，然后**重新登录**生效。
 - **一键自检**：运行 `serialkit doctor`（或独立版 `./uartd doctor`）可立即查看检测到的串口和权限状态。
 
-## 在 MCP 客户端里用
+## 在任意 MCP 客户端里用（全 Harness 通用 + 实时同屏 Web 工作台）
 
 运行 `serialkit config`（或 `serialkit config claude` / `cursor` / `vscode` / `windsurf`）直接复制配置，或手动写入：
 
 ```json
 {
   "mcpServers": {
-    "serial": { "command": "npx", "args": ["-y", "serialkit"] }
+    "serial": {
+      "command": "npx",
+      "args": ["-y", "serialkit"],
+      "env": {
+        "UART_ORCHESTRATOR_PROFILES": "/可选/你的私有串口配置目录"
+      }
+    }
   }
 }
 ```
 
-（若已全局安装 `npm i -g serialkit`，可改用 `"command": "serialkit", "args": []`，启动更快。）
+- **自动共享实时 Web 控制台**：Claude Code、Cursor、Codex、Antigravity、Windsurf、Cline 等任意客户端拉起 `serialkit` MCP 时，`uartd stdio` 会自动在 `http://127.0.0.1:8787` 启动同一个串口会话的 Web 控制台（`uart_view` / `uart_serial status` 也会直接返回 `webConsole` 地址）。随时打开浏览器或运行 `serialkit open`，即可与 AI 同屏实时看帧带、波形图和冒烟进度，也能随时手动收发或复位；如只需纯无头模式，传 `--no-hub` 或设 `UART_NO_HUB=1`。
+- 若已全局安装 `npm i -g serialkit`，可改用 `"command": "serialkit", "args": []`，启动更快。
 
 只要浏览器控制台、不用 MCP 客户端：
 
 ```bash
-serialkit-hub --open          # 自动打开 http://127.0.0.1:8787
+serialkit open                # 已有运行中的 MCP/Hub 则直接打开，否则自动启动 http://127.0.0.1:8787
 ```
 
 ## 工具

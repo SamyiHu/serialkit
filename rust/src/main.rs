@@ -50,8 +50,24 @@ enum Command {
         #[arg(long)]
         open: bool,
     },
-    /// Speak MCP over stdin/stdout.
-    Stdio,
+    /// Speak MCP over stdin/stdout (automatically hosts a shared local Web Console Hub unless --no-hub is set).
+    Stdio {
+        /// Disable the embedded HTTP/SSE Web Console Hub (pure headless MCP).
+        #[arg(long)]
+        no_hub: bool,
+        /// Preferred host for the embedded Web Console Hub.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Preferred TCP port for the embedded Web Console Hub.
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        /// Number of following ports to try when the preferred one is busy.
+        #[arg(long, default_value_t = 30)]
+        port_span: u16,
+        /// Automatically open the Web Console in the default browser.
+        #[arg(long)]
+        open: bool,
+    },
     /// Check serial ports, permissions, and environment health.
     Doctor,
 }
@@ -113,6 +129,45 @@ fn run_doctor() {
     }
 }
 
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn is_bind_busy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::AddrInUse
+        || err.kind() == std::io::ErrorKind::PermissionDenied
+        || err.raw_os_error() == Some(10048)
+}
+
+fn bind_in_range(
+    host: &str,
+    port: u16,
+    port_span: u16,
+) -> Result<(std::sync::Arc<tiny_http::Server>, String, u16), std::io::Error> {
+    let mut last = None;
+    for candidate in port..=port.saturating_add(port_span) {
+        let addr = format_bind_addr(host, candidate);
+        match hub::bind(&addr) {
+            Ok(server) => return Ok((server, addr, candidate)),
+            Err(err) => {
+                if !is_bind_busy(&err) {
+                    return Err(err);
+                }
+                last = Some(err);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("no free port in {port}..={}", port.saturating_add(port_span)),
+        )
+    }))
+}
+
 fn main() {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or_else(|| {
@@ -140,35 +195,67 @@ fn main() {
             let manager = SerialManager::new();
             let profiles_dir = util::resolve_profiles_dir();
             let state = hub::HubState::new_with_security(manager, &profiles_dir, loopback_only, auth_token);
-            let mut last = None;
-            for candidate in port..=port.saturating_add(port_span) {
-                let addr = format_bind_addr(&host, candidate);
-                match hub::serve(state.clone(), &addr, open) {
-                    Ok(()) => return,
+            match bind_in_range(&host, port, port_span) {
+                Ok((server, addr, bound_port)) => {
+                    let url = format!("http://{addr}");
+                    let _ad_guard = util::HubAdGuard::advertise(&url, bound_port, "uartd-hub");
+                    if let Err(err) = hub::serve_bound(state, server, &addr, open) {
+                        eprintln!("uartd: hub serve failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "uartd: cannot bind any port in {port}..{}: {err}",
+                        port.saturating_add(port_span)
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        Command::Stdio { no_hub, host, port, port_span, open } => {
+            let manager = SerialManager::new();
+            let profiles_dir = util::resolve_profiles_dir();
+            let loopback_only = is_loopback_host(&host);
+            let auth_token = std::env::var("UART_HUB_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let hub_enabled = !no_hub && !env_flag("UART_NO_HUB") && (loopback_only || auth_token.is_some());
+            let state = hub::HubState::new_with_security(manager, &profiles_dir, loopback_only, auth_token);
+
+            let mut hub_url: Option<String> = None;
+            let mut bound_server: Option<std::sync::Arc<tiny_http::Server>> = None;
+            let mut _ad_guard = util::HubAdGuard::none();
+            let mut hub_thread = None;
+
+            if hub_enabled {
+                match bind_in_range(&host, port, port_span) {
+                    Ok((server, addr, bound_port)) => {
+                        let url = format!("http://{addr}");
+                        _ad_guard = util::HubAdGuard::advertise(&url, bound_port, "uartd-stdio");
+                        hub_url = Some(url);
+                        bound_server = Some(server.clone());
+                        let bg_state = state.clone();
+                        hub_thread = Some(std::thread::spawn(move || {
+                            let _ = hub::serve_bound(bg_state, server, &addr, open);
+                        }));
+                    }
                     Err(err) => {
-                        // Windows maps WSAEADDRINUSE (10048) to Other, so check
-                        // the raw OS error as well as the portable ErrorKind.
-                        let busy = err.kind() == std::io::ErrorKind::AddrInUse
-                            || err.kind() == std::io::ErrorKind::PermissionDenied
-                            || err.raw_os_error() == Some(10048);
-                        if !busy {
-                            eprintln!("uartd: cannot bind {addr}: {err}");
-                            std::process::exit(1);
-                        }
-                        last = Some(err);
+                        eprintln!("uartd: embedded Web Console Hub unavailable ({err}); continuing in stdio-only MCP mode");
                     }
                 }
             }
-            eprintln!(
-                "uartd: cannot bind any port in {port}..{}: {}",
-                port.saturating_add(port_span),
-                last.map(|e| e.to_string()).unwrap_or_default()
-            );
-            std::process::exit(1);
-        }
-        Command::Stdio => {
-            let manager = SerialManager::new();
-            if let Err(err) = mcp::serve(manager) {
+
+            let res = mcp::serve(state, hub_url);
+            if let Some(server) = bound_server {
+                server.unblock();
+            }
+            if let Some(handle) = hub_thread {
+                let _ = handle.join();
+            }
+            drop(_ad_guard);
+            if let Err(err) = res {
                 eprintln!("uartd: mcp loop failed: {err}");
                 std::process::exit(1);
             }
